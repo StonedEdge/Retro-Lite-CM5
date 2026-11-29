@@ -1,0 +1,690 @@
+#!/usr/bin/env python3
+"""Game launcher wrapper for ES-DE: per-game settings for the CM5 quick menu.
+
+ES-DE runs every wrapped command as
+  cm5-launch [--mangohud] SYSTEM ROM -- EMULATOR-COMMAND...
+
+1. It writes $XDG_RUNTIME_DIR/cm5-game.json (system, ROM, title). The menu
+   watches that file: it shows the game on its Game tab and applies the game's
+   saved performance profile and overlay preset, putting the global ones back
+   when the file goes away.
+2. If the game has a saved resolution and the emulator is one we know, the
+   emulator's own resolution setting is changed just before it starts and the
+   original line is put back after it exits, so no other game sees it.
+3. It runs the emulator (through MangoHud with --mangohud), waits for it, then
+   cleans up.
+
+Per-game settings live in ~/.config/cm5-menu/games.json, written by the menu,
+separately for docked and handheld play:
+  {"ps2/Game.chd": {"docked": {"profile": "Max+", "scale": "3"},
+                    "handheld": {"profile": "Max", "scale": "2"}}, ...}
+"""
+import glob, json, os, re, shutil, signal, subprocess, sys, threading, time
+
+HOME = os.path.expanduser('~')
+GAMES = f'{HOME}/.config/cm5-menu/games.json'
+RUNTIME = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+CURRENT = f'{RUNTIME}/cm5-game.json'
+
+
+LOG = os.path.expanduser('~/.cache/cm5-launch.log')
+
+
+def log(*a):
+    """To stderr and to ~/.cache/cm5-launch.log (ES-DE hides stderr)."""
+    msg = ' '.join(str(x) for x in a)
+    print('cm5-launch:', msg, file=sys.stderr, flush=True)
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, 'a') as f:
+            f.write(f'{time.strftime("%F %T")} {msg}\n')
+    except OSError:
+        pass
+
+
+# Emulators whose resolution we can set: how to recognise them in the command
+# line, and the config line that holds the setting. "key" is a regex for the
+# line; the value is written in the file's own style.
+EMULATORS = {
+    # AetherSX2 is handled by aether_prepare(); this entry only identifies it.
+    'aethersx2': dict(match=r'aethersx2|pcsx2', file=f'{HOME}/.config/aethersx2/inis/PCSX2.ini',
+                      key=r'upscale_multiplier\s*=', line='upscale_multiplier = {v}'),
+    'ppsspp': dict(match=r'ppsspp', file=f'{HOME}/.config/ppsspp/PSP/SYSTEM/ppsspp.ini',
+                   key=r'InternalResolution\s*=', line='InternalResolution = {v}'),
+    'azahar': dict(match=r'azahar', file=f'{HOME}/.config/azaharplus-emu/qt-config.ini',
+                   key=r'resolution_factor=', line='resolution_factor={v}'),
+    # melonDS 1.x keeps settings in melonDS.toml ([3D.GL] ScaleFactor), 0.9.x
+    # in melonDS.ini (GL_ScaleFactor). The scale only matters with the
+    # OpenGL renderer.
+    'melonds-toml': dict(match=r'melonds(?!.*libretro)', file=f'{HOME}/.config/melonDS/melonDS.toml',
+                         section='[3D.GL]', key=r'ScaleFactor\s*=', line='ScaleFactor = {v}'),
+}
+
+AETHER = f'{HOME}/.config/aethersx2'
+SERIALS = f'{HOME}/.cache/cm5-ps2-serials.json'
+# PS2 face buttons by position with the Switch 2 bridge's pad. AetherSX2's SDL
+# has no mapping for that pad and numbers its buttons by key code: A (right,
+# 304) becomes SDL "A", B (bottom, 305) "B", Y (left, 307) "X" and X (top,
+# 308) "Y". Top and left already match Triangle and Square; only Cross and
+# Circle need swapping, so that B (bottom) is Cross and A (right) is Circle.
+PS2_FACE_SWAP = {'Cross': 'B', 'Circle': 'A', 'Triangle': 'Y', 'Square': 'X'}
+
+
+def edit_lines(path, edits):
+    """edits: [(key, new line)], each key replacing its first line. Returns
+    [(path, index, original line)] for restore_line()."""
+    try:
+        with open(path) as f:
+            lines = f.read().split('\n')
+    except OSError:
+        return []
+    saved = []
+    for key, new in edits:
+        for i, l in enumerate(lines):
+            if re.match(rf'{re.escape(key)}\s*=', l.strip()):
+                saved.append((path, i, l))
+                lines[i] = new
+                break
+    if saved:
+        with open(path, 'r+') as f:
+            f.write('\n'.join(lines))
+            f.truncate()
+    return saved
+
+
+def iso_serial(rom):
+    """The game's serial (SCUS-97481) from SYSTEM.CNF in a plain ISO image."""
+    try:
+        with open(rom, 'rb') as f:
+            f.seek(16 * 2048)
+            pvd = f.read(2048)
+            if pvd[1:6] != b'CD001':
+                return None
+            root = pvd[156:190]
+            lba, size = int.from_bytes(root[2:6], 'little'), int.from_bytes(root[10:14], 'little')
+            f.seek(lba * 2048)
+            data = f.read(min(size, 65536))
+            off = 0
+            while off < len(data):
+                n = data[off]
+                if n == 0:
+                    off = (off // 2048 + 1) * 2048
+                    continue
+                name = data[off + 33:off + 33 + data[off + 32]].split(b';')[0]
+                if name.upper() == b'SYSTEM.CNF':
+                    flba = int.from_bytes(data[off + 2:off + 6], 'little')
+                    fsize = int.from_bytes(data[off + 10:off + 14], 'little')
+                    f.seek(flba * 2048)
+                    cnf = f.read(min(fsize, 4096)).decode(errors='replace')
+                    m = re.search(r'BOOT2?\s*=\s*cdrom0?:\\?([A-Z]{4})[_-](\d{3})\.(\d{2})', cnf, re.I)
+                    return f'{m.group(1).upper()}-{m.group(2)}{m.group(3)}' if m else None
+                off += n
+    except OSError:
+        pass
+    return None
+
+
+def ps2_serial(rom):
+    """From the image if it is a plain ISO, else from what AetherSX2 logged on an
+    earlier run of the same game (see remember_ps2_serial)."""
+    if rom.lower().endswith('.iso'):
+        serial = iso_serial(rom)
+        if serial:
+            return serial
+    try:
+        with open(SERIALS) as f:
+            return json.load(f).get(rom)
+    except (OSError, ValueError):
+        return None
+
+
+def remember_ps2_serial(rom):
+    try:
+        with open(f'{AETHER}/logs/emulog.txt', errors='replace') as f:
+            m = re.search(r'\b([A-Z]{4}-\d{5})\b', f.read())
+        if not m:
+            return
+        try:
+            with open(SERIALS) as f:
+                known = json.load(f)
+        except (OSError, ValueError):
+            known = {}
+        if known.get(rom) != m.group(1):
+            known[rom] = m.group(1)
+            os.makedirs(os.path.dirname(SERIALS), exist_ok=True)
+            write_atomic(SERIALS, json.dumps(known, indent=1))
+    except OSError:
+        pass
+
+
+def switch2_pad_connected():
+    for phys in glob.glob('/sys/class/input/input*/phys'):
+        try:
+            if open(phys).read().startswith('ngc/'):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def docked():
+    for status in glob.glob('/sys/class/drm/card*-*/status'):
+        conn = os.path.basename(os.path.dirname(status)).split('-', 1)[1]
+        try:
+            if conn.startswith(('HDMI', 'DP')) and open(status).read().strip() == 'connected':
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def aether_prepare(settings, rom):
+    """Resolution and renderer for this game, in the main settings and in
+    AetherSX2's own per-game file (which would otherwise win); and when docked
+    with a Switch 2 controller, player 1 on that controller with the face
+    buttons in PS2 positions. Returns what to restore."""
+    saved, edits = [], []
+    if settings.get('scale'):
+        edits.append(('upscale_multiplier', f'upscale_multiplier = {settings["scale"]}'))
+    if settings.get('renderer'):
+        edits.append(('Renderer', f'Renderer = {settings["renderer"]}'))
+    if edits:
+        saved += edit_lines(f'{AETHER}/inis/PCSX2.ini', edits)
+        serial = ps2_serial(rom)
+        if serial:
+            for gs in glob.glob(f'{AETHER}/gamesettings/{serial}_*.ini'):
+                saved += edit_lines(gs, edits)
+        else:
+            log(f'{rom}: serial unknown, AetherSX2 per-game settings may override (known after one run)')
+    if docked() and switch2_pad_connected():
+        saved += ps2_pad_for_switch2(f'{AETHER}/inis/PCSX2.ini')
+        log('docked with a Switch 2 controller: PS2 player 1 on controller 1, face buttons by position')
+    return saved
+
+
+def ps2_pad_for_switch2(path):
+    """[Pad1] on controller 1 (controller 0 is the pad's motion sensor when
+    docked) with Nintendo-label face buttons."""
+    try:
+        with open(path) as f:
+            lines = f.read().split('\n')
+    except OSError:
+        return []
+    saved, inside = [], False
+    for i, l in enumerate(lines):
+        st = l.strip()
+        if st.startswith('['):
+            inside = st == '[Pad1]'
+            continue
+        # Any controller number: a hand-edited SDL-1 from testing counts too.
+        m = re.match(r'(\w+)\s*=\s*SDL-\d+/(.*)$', st) if inside else None
+        if not m:
+            continue
+        name, src = m.groups()
+        src = PS2_FACE_SWAP.get(name, src)
+        saved.append((path, i, l))
+        lines[i] = f'{name} = SDL-1/{src}'
+    if saved:
+        with open(path, 'r+') as f:
+            f.write('\n'.join(lines))
+            f.truncate()
+    return saved
+
+
+AZAHAR_INI = f'{HOME}/.config/azaharplus-emu/qt-config.ini'
+
+
+def azahar_controller():
+    """Pick Azahar's controller profile for how the handheld is used now.
+
+    Azahar ties each button to one specific controller, so the built-in pad's
+    profile does nothing when docked (that pad is switched off). Docked with a
+    Switch 2 controller, the profile named "switch2" is selected; otherwise the
+    first profile (the built-in pad's). The previous choice is put back on exit.
+    """
+    try:
+        with open(AZAHAR_INI) as f:
+            text = f.read()
+    except OSError:
+        return []
+    names = {int(n): v.strip() for n, v in re.findall(r'^profiles\\(\d+)\\name=(.*)$', text, re.M)}
+    want = 0
+    if docked() and switch2_pad_connected():
+        match = [n for n, v in names.items() if v.lower() == 'switch2']
+        if not match:
+            log('Azahar: docked, but no controller profile named "switch2"')
+            return []
+        want = match[0] - 1  # profiles\1 is profile 0
+    return edit_lines(AZAHAR_INI, [('profile', f'profile={want}'),
+                                   ('profile\\default', 'profile\\default=false')])
+
+
+EDEN_INI = f'{HOME}/.config/eden/qt-config.ini'
+
+
+def eden_filter(settings):
+    """Eden's upscaling filter (Renderer scaling_filter: 6 FSR, 13 SGSR, ...)
+    and FSR sharpness for this game's session. A game's own per-game Eden
+    settings, if it has any, still win over these."""
+    edits = []
+    if settings.get('filter') not in (None, ''):
+        edits += [('scaling_filter', f'scaling_filter={settings["filter"]}'),
+                  ('scaling_filter\\default', 'scaling_filter\\default=false')]
+    if settings.get('sharpness') not in (None, ''):
+        edits += [('fsr_sharpening_slider', f'fsr_sharpening_slider={settings["sharpness"]}'),
+                  ('fsr_sharpening_slider\\default', 'fsr_sharpening_slider\\default=false')]
+    return edit_lines(EDEN_INI, edits) if edits else []
+
+
+DISPLAYS = f'{HOME}/bin/cm5-displays'
+
+
+def azahar_dual():
+    """Dual-screen mode: the top screen on the TV, the bottom screen on the
+    handheld's own screen. Returns what to restore, or None if the screens
+    could not be set up (the game then starts as usual).
+
+    Azahar's "Separate Windows" layout gives each 3DS screen its own window;
+    the menu extension puts the first on the TV and the second on the handheld
+    screen. Leaving that layout while a game runs crashes Azahar here (the Mali
+    Vulkan driver still presents to the window Qt has just destroyed), so
+    Azahar's "next layout" key is limited to this one layout until the game
+    ends.
+    """
+    try:
+        r = subprocess.run([DISPLAYS, 'dual'], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f'dual screen: {e}')
+        return None
+    if r.returncode != 0:
+        log(f'dual screen: {(r.stderr or r.stdout).strip()}')
+        return None
+    log((r.stdout or '').strip())
+    # Let GNOME finish switching, so Azahar's windows open on the new layout.
+    time.sleep(1.5)
+    return edit_lines(AZAHAR_INI, [('layout_option', 'layout_option=4'),
+                                   ('layout_option\\default', 'layout_option\\default=false'),
+                                   ('layouts_to_cycle', 'layouts_to_cycle=4'),
+                                   ('layouts_to_cycle\\default', 'layouts_to_cycle\\default=false')])
+
+
+MELONDS_TOML = f'{HOME}/.config/melonDS/melonDS.toml'
+# Keyboard hotkeys the menu presses for melonDS, as Qt key codes: Insert and
+# Home, which melonDS uses for nothing else (its F keys load and save states).
+# Earlier versions bound F9/F10; those bindings are moved too.
+MELONDS_HOTKEYS = {'HK_SwapScreens': 0x01000006, 'HK_SwapScreenEmphasis': 0x01000010}
+MELONDS_OLD_KEYS = {'-1', str(0x01000038), str(0x01000039)}
+# Controller hotkeys: R2 swaps the screens, L2 swaps the emphasis (the DS has
+# no L2/R2). melonDS reads the controller's raw button numbers, which differ:
+# the built-in pad sends ZL/ZR as buttons 6/7, the Switch 2 bridge's pad as 8/9.
+MELONDS_PAD_HOTKEYS = {'HK_SwapScreens': 'r2', 'HK_SwapScreenEmphasis': 'l2'}
+# Per-game screen settings, in melonDS's first window section.
+MELONDS_SCREEN = {'layout': 'ScreenLayout', 'rotation': 'ScreenRotation', 'sizing': 'ScreenSizing'}
+
+
+def trigger_buttons():
+    """Raw button numbers of L2/R2 on the pad melonDS will use."""
+    if docked() and switch2_pad_connected():
+        return {'l2': 8, 'r2': 9}
+    return {'l2': 6, 'r2': 7}
+
+
+def melonds_prepare(settings):
+    """Bind the menu's hotkeys and apply this game's screen settings.
+
+    Hotkeys are bound for good (only those still unbound, -1). Screen settings
+    are returned as (path, line index, original line) for restoring.
+    """
+    try:
+        with open(MELONDS_TOML) as f:
+            lines = f.read().split('\n')
+    except OSError:
+        return []
+    section, window, saved = '', None, []
+    renderer = '0'
+    for i, l in enumerate(lines):
+        s = l.strip()
+        if s.startswith('['):
+            section = s.lower()
+            continue
+        m = re.match(r'(\w+)\s*=\s*(.*)$', s)
+        if not m:
+            continue
+        k, v = m.groups()
+        if 'keyboard' in section and k in MELONDS_HOTKEYS and v in MELONDS_OLD_KEYS:
+            lines[i] = f'{k} = {MELONDS_HOTKEYS[k]}'
+        if 'joystick' in section and k in MELONDS_PAD_HOTKEYS:
+            lines[i] = f'{k} = {trigger_buttons()[MELONDS_PAD_HOTKEYS[k]]}'
+        if section == '[3d]' and k == 'Renderer':
+            renderer = v
+            if settings.get('renderer') not in (None, ''):
+                saved.append((MELONDS_TOML, i, l))
+                lines[i] = f'Renderer = {settings["renderer"]}'
+                renderer = settings['renderer']
+        if k == 'ScreenLayout' and window is None:
+            window = section
+        if section == window:
+            for field, key in MELONDS_SCREEN.items():
+                if k == key and settings.get(field) not in (None, ''):
+                    saved.append((MELONDS_TOML, i, l))
+                    lines[i] = f'{key} = {settings[field]}'
+    with open(MELONDS_TOML, 'r+') as f:
+        f.write('\n'.join(lines))
+        f.truncate()
+    return saved, renderer
+
+
+def zink_env(env):
+    """Desktop OpenGL through Mesa's Zink on the Mali Vulkan driver.
+
+    The library search order puts the Mali driver's own libEGL first, which
+    only offers OpenGL ES; with the normal folder first, programs get Mesa's,
+    and Mesa runs OpenGL on Vulkan (Zink). melonDS's OpenGL renderer needs
+    desktop OpenGL 3.2, which Zink provides here.
+    """
+    env['LD_LIBRARY_PATH'] = '/usr/lib/aarch64-linux-gnu' + (':' + env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
+    env['MESA_LOADER_DRIVER_OVERRIDE'] = 'zink'
+    env['QT_QPA_PLATFORM'] = 'wayland'
+
+
+def load_games():
+    try:
+        with open(GAMES) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+MODES = ('docked', 'handheld')
+
+
+def game_settings(key):
+    """This game's settings for how the handheld is used now. The menu saves
+    them per mode ({"docked": {...}, "handheld": {...}}); settings saved before
+    that sit directly in the entry and count for both modes."""
+    g = load_games().get(key, {})
+    settings = {k: v for k, v in g.items() if k not in MODES}
+    settings.update(g.get('docked' if docked() else 'handheld', {}))
+    return settings
+
+
+def write_atomic(path, text):
+    tmp = f'{path}.tmp{os.getpid()}'
+    with open(tmp, 'w') as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def set_line(spec, value):
+    """Replace the setting's line; return (path, original line) to restore."""
+    path = spec['file']
+    try:
+        with open(path) as f:
+            lines = f.read().split('\n')
+    except OSError:
+        return None
+    section = spec.get('section')
+    inside = section is None
+    for i, l in enumerate(lines):
+        s = l.strip()
+        if section and s.startswith('['):
+            inside = s == section
+            continue
+        if inside and re.match(spec['key'], s):
+            old = lines[i]
+            lines[i] = spec['line'].format(v=value)
+            # Azahar ignores a value whose "\default" flag says it is the default.
+            if spec['key'] == 'resolution_factor=':
+                lines = [re.sub(r'^resolution_factor\\default=true$', r'resolution_factor\\default=false', x) for x in lines]
+            # Edited in place so the emulator's own watchers (if any) keep the file.
+            with open(path, 'r+') as f:
+                f.write('\n'.join(lines))
+                f.truncate()
+            return path, i, old
+    return None
+
+
+def restore_line(saved):
+    """Put a saved line back. The emulator may have rewritten its config on
+    exit, so the line is found again by its key if it moved."""
+    if isinstance(saved, list):
+        for item in reversed(saved):
+            restore_line(item)
+        return
+    path, i, old = saved
+    key = re.split(r'\s*=', old.strip(), maxsplit=1)[0]
+    same = lambda l: re.split(r'\s*=', l.strip(), maxsplit=1)[0] == key
+    try:
+        with open(path) as f:
+            lines = f.read().split('\n')
+        if not (i < len(lines) and same(lines[i])):
+            i = next((j for j, l in enumerate(lines) if same(l)), None)
+        if i is None:
+            return
+        lines[i] = old
+        with open(path, 'r+') as f:
+            f.write('\n'.join(lines))
+            f.truncate()
+    except OSError as e:
+        log(f'could not restore {path}: {e}')
+
+
+# Programs a start script runs beside the emulator. Once only these are left in
+# the game's process group, the game is over.
+HELPERS = {'gptokeyb', 'gptokeyb2', 'sleep'}
+
+
+def group_members(pgid):
+    """(pid, name) of every process in the process group."""
+    found = []
+    for stat in glob.glob('/proc/[0-9]*/stat'):
+        try:
+            with open(stat) as f:
+                data = f.read()
+            # The name is in parentheses and may contain spaces.
+            name = data[data.index('(') + 1:data.rindex(')')]
+            fields = data[data.rindex(')') + 2:].split()
+            if fields[0] != 'Z' and int(fields[2]) == pgid:
+                found.append((int(stat.split('/')[2]), name))
+        except (OSError, ValueError, IndexError):
+            pass
+    return found
+
+
+def wait_for_game(pgid):
+    """Some start scripts run the emulator in the background and exit at
+    once (the Ryujinx ones end with "&"). Wait until nothing but helpers is
+    left of the game's process group."""
+    while any(name not in HELPERS for _, name in group_members(pgid)):
+        time.sleep(0.5)
+
+
+def killpg(pgid, sig):
+    """Signal a process group; False if it no longer exists."""
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError as e:
+        log(f'signal {sig} to group {pgid}: {e}')
+        return False
+
+
+# Set by SIGUSR1 (the menu's "Restart game"): the game is ended and started
+# again with the settings saved now, while ES-DE keeps waiting.
+restart_requested = False
+# Set by a stop request (ES-DE closing, Ctrl+C): never restart after one.
+stop_requested = False
+
+
+def main():
+    args = sys.argv[1:]
+    mangohud = False
+    if args and args[0] == '--mangohud':
+        mangohud, args = True, args[1:]
+    if '--' not in args or args.index('--') < 2:
+        sys.exit('usage: cm5-launch [--mangohud] SYSTEM ROM -- COMMAND...')
+    system, rom = args[0], args[1]
+    command = args[args.index('--') + 1:]
+    key = f'{system}/{os.path.basename(rom)}'
+    global restart_requested
+    try:
+        while True:
+            restart_requested = False
+            code = run(system, rom, command, mangohud, key)
+            if not restart_requested or stop_requested:
+                break
+            log(f'{key}: restarting')
+            time.sleep(1)
+    finally:
+        try:
+            with open(CURRENT) as f:
+                if json.load(f).get('pid') == os.getpid():
+                    os.remove(CURRENT)
+        except (OSError, ValueError):
+            pass
+    sys.exit(code if code >= 0 else 1)
+
+
+def run(system, rom, cmd, mangohud, key):
+    """Prepares and runs the game once; returns its exit code."""
+    settings = game_settings(key)
+    env = dict(os.environ)
+
+    cmdline = ' '.join(cmd).lower()
+    emulator = None
+    saved = None
+    dual = False
+    if system == 'switch' and re.search(r'eden', cmdline):
+        emulator = 'eden'
+        if settings.get('scale'):
+            env['EDEN_RES_SCALE'] = settings['scale']
+        saved = eden_filter(settings)
+        # The patched Eden's FSR/SGSR output cap (eden-es.sh: 720 lines).
+        if settings.get('srcap'):
+            env['EDEN_MALI_SR_MAX_HEIGHT'] = settings['srcap']
+    elif system == 'switch' and re.search(r'ryujinx', cmdline):
+        # The start-ryujinx-*.sh scripts pass --resolution-scale
+        # ${RYUJINX_RES_SCALE:-their own value} (see cm5-ryujinx-scripts).
+        emulator = 'ryujinx'
+        if settings.get('scale'):
+            env['RYUJINX_RES_SCALE'] = settings['scale']
+    else:
+        for name, spec in EMULATORS.items():
+            if re.search(spec['match'], cmdline) and os.path.exists(spec['file']):
+                emulator = name.split('-')[0]
+                saved = []
+                if emulator == 'aethersx2':
+                    saved += aether_prepare(settings, rom)
+                elif settings.get('scale'):
+                    s = set_line(spec, settings['scale'])
+                    if s:
+                        saved.append(s)
+                    else:
+                        log(f'{name}: setting not found in {spec["file"]}')
+                if emulator == 'azahar':
+                    saved += azahar_controller()
+                    more = azahar_dual() if settings.get('dual') and docked() else None
+                    if more is not None:
+                        saved += more
+                        dual = True
+                    # Screen layout for this game. Separate Windows (4) is only
+                    # used by the dual-screen mode: switching away from it
+                    # mid-game crashes Azahar here.
+                    elif settings.get('layout') not in (None, ''):
+                        saved += edit_lines(AZAHAR_INI, [('layout_option', f'layout_option={settings["layout"]}'),
+                                                         ('layout_option\\default', 'layout_option\\default=false')])
+                if emulator == 'melonds':
+                    more, renderer = melonds_prepare(settings)
+                    saved += more
+                    # Any OpenGL renderer (1, or 2 for compute) needs Zink here.
+                    if renderer not in ('0', ''):
+                        zink_env(env)
+                        log('melonDS on OpenGL: through Zink')
+                    # Start in full screen (melonDS's own --fullscreen option).
+                    if '-f' not in cmd and '--fullscreen' not in cmd:
+                        cmd = cmd[:1] + ['--fullscreen'] + cmd[1:]
+                break
+
+    title = re.sub(r'\.[^.]+$', '', os.path.basename(rom))
+    write_atomic(CURRENT, json.dumps({'key': key, 'system': system, 'rom': rom, 'title': title,
+                                      'emulator': emulator, 'pid': os.getpid(), 'dual': dual}))
+    log(f'{key}: emulator={emulator} settings={settings}')
+
+    # Older ES-DE commands passed --mangohud; the precommand now does this.
+    if mangohud and 'MANGOHUD' not in env:
+        mh = shutil.which('mangohud') or '/usr/local/bin/mangohud'
+        cmd = [mh] + cmd
+    # Big cores only (per game): the A76 cores 4-7. Eden places its own
+    # threads (EDEN_THREAD_PLACEMENT in eden-es.sh), so it is left alone.
+    if settings.get('pin') == 'big' and emulator != 'eden' and shutil.which('taskset'):
+        cmd = ['taskset', '-c', '4-7'] + cmd
+        log('pinned to the big cores (4-7)')
+    # MangoHud for every Vulkan game, from any ES-DE entry: MANGOHUD=1 turns
+    # on its Vulkan layer (an implicit layer, so nothing else is needed). What
+    # it shows comes from MangoHud.conf, which the menu's overlay row sets, so
+    # "Off" there keeps it loaded but hidden and it can be turned on mid-game.
+    env.setdefault('MANGOHUD', '1')
+    # Not for OpenGL ES: MangoHud's EGL hook needs eglGetPlatformDisplayEXT,
+    # which the Mali driver's EGL does not have; preloaded into AetherSX2 on
+    # its OpenGL (ES) renderer it calls a null pointer and the emulator aborts
+    # ("Failed to get function 'eglGetPlatformDisplayEXT'", then a page
+    # fault). So OpenGL games get no overlay; AetherSX2 shows it on Vulkan.
+    log(f'running: {cmd}')
+    child = None
+    try:
+        try:
+            # Own process group: the emulator and anything its start script
+            # runs beside it (gptokeyb for Azahar) can be ended together.
+            child = subprocess.Popen(cmd, env=env, start_new_session=True)
+        except OSError as e:
+            log(f'could not start {cmd[0]}: {e}')
+            raise
+        # Pass a stop request on to the emulator, then still clean up.
+        def stop(s, f):
+            global stop_requested
+            stop_requested = True
+            killpg(child.pid, s)
+            # The same fallback as for a restart: an emulator that only goes
+            # back to its game list is ended after 5 s.
+            pgid = child.pid
+            threading.Timer(5, lambda: killpg(pgid, signal.SIGKILL)).start()
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, stop)
+
+        def restart(s, f):
+            global restart_requested
+            restart_requested = True
+            killpg(child.pid, signal.SIGTERM)
+            # Some emulators answer a stop request by going back to their
+            # own game list instead of exiting (AetherSX2 does). By now the
+            # game itself has been shut down cleanly, memory cards written,
+            # so whatever is left of it is ended.
+            pgid = child.pid
+            threading.Timer(5, lambda: killpg(pgid, signal.SIGKILL)).start()
+        signal.signal(signal.SIGUSR1, restart)
+        code = child.wait()
+        wait_for_game(child.pid)
+        # ES-DE waits until every program sharing its output has exited, so
+        # helpers left running by a start script would keep it from coming
+        # back. End whatever is left of the game's group.
+        if killpg(child.pid, signal.SIGTERM):
+            time.sleep(1)
+            killpg(child.pid, signal.SIGKILL)
+    finally:
+        if saved:
+            restore_line(saved)
+        if dual:
+            try:
+                subprocess.run([DISPLAYS, 'tv'], timeout=20, check=False)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                log(f'dual screen: back to the TV only: {e}')
+        if emulator == 'aethersx2':
+            remember_ps2_serial(rom)
+    return code
+
+
+
+if __name__ == '__main__':
+    main()

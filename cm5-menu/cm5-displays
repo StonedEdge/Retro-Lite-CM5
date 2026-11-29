@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Screen arrangement while docked, for the dual-screen 3DS mode.
+
+  cm5-displays dual    TV and the handheld's own screen side by side: the TV
+                       on the left as the main screen, the handheld screen to
+                       its right
+  cm5-displays tv      TV only again (what dock-screen sets when docking)
+  cm5-displays status  the screens GNOME knows about
+
+dock-screen turns the handheld screen off whenever it is on while docked. While
+the flag file $XDG_RUNTIME_DIR/cm5-dual exists it leaves it on, so "dual"
+writes the flag before switching and "tv" removes it. dock-screen also removes
+the flag when the handheld is undocked.
+
+Changes are made through Mutter's DisplayConfig interface as temporary
+configurations: they are not saved to monitors.xml.
+"""
+import os, sys, xml.etree.ElementTree as ET
+from gi.repository import Gio, GLib
+
+NAME = 'org.gnome.Mutter.DisplayConfig'
+PATH = '/org/gnome/Mutter/DisplayConfig'
+RUNTIME = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+FLAG = f'{RUNTIME}/cm5-dual'
+MONITORS_XML = os.path.expanduser('~/.config/monitors.xml')
+TEMPORARY = 1
+ROTATIONS = {'normal': 0, 'left': 1, 'upside_down': 2, 'right': 3}
+
+bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+
+
+def call(method, args=None):
+    return bus.call_sync(NAME, PATH, NAME, method, args, None, Gio.DBusCallFlags.NONE, -1, None).unpack()
+
+
+def pick_mode(modes):
+    """The current mode, else the preferred one, else the first."""
+    return (next((m for m in modes if m[6].get('is-current')), None)
+            or next((m for m in modes if m[6].get('is-preferred')), None)
+            or modes[0])
+
+
+def saved_transform(connector):
+    """The rotation GNOME uses for this screen when it is on (from
+    monitors.xml), so the handheld screen is turned the same way as in
+    handheld mode. 0 (not turned) if nothing is saved."""
+    try:
+        root = ET.parse(MONITORS_XML).getroot()
+    except (OSError, ET.ParseError):
+        return 0
+    for lm in root.iter('logicalmonitor'):
+        if any(c.text == connector for c in lm.iter('connector')):
+            t = lm.find('transform')
+            if t is None:
+                return 0
+            value = ROTATIONS.get((t.findtext('rotation') or 'normal').strip(), 0)
+            if (t.findtext('flipped') or 'no').strip() == 'yes':
+                value += 4
+            return value
+    return 0
+
+
+def screens():
+    serial, monitors, logical, _ = call('GetCurrentState')
+    builtin = [m for m in monitors if m[2].get('is-builtin')]
+    external = [m for m in monitors if not m[2].get('is-builtin')]
+    return serial, builtin, external, logical
+
+
+def apply(serial, config):
+    call('ApplyMonitorsConfig', GLib.Variant('(uua(iiduba(ssa{sv}))a{sv})', (serial, TEMPORARY, config, {})))
+
+
+def dual():
+    serial, builtin, external, _ = screens()
+    if not external:
+        sys.exit('cm5-displays: not docked (no external screen)')
+    if not builtin:
+        sys.exit('cm5-displays: the handheld screen is not listed by GNOME')
+    tv, hand = external[0], builtin[0]
+    tv_mode, hand_mode = pick_mode(tv[1]), pick_mode(hand[1])
+    hand_conn = hand[0][0]
+    # Written first: the change below makes dock-screen check the screens.
+    with open(FLAG, 'w') as f:
+        f.write('1\n')
+    config = [
+        (0, 0, 1.0, 0, True, [(tv[0][0], tv_mode[0], {})]),
+        (tv_mode[1], 0, 1.0, saved_transform(hand_conn), False, [(hand_conn, hand_mode[0], {})]),
+    ]
+    try:
+        apply(serial, config)
+    except GLib.Error as e:
+        os.remove(FLAG)
+        sys.exit(f'cm5-displays: {e.message}')
+    print(f'cm5-displays: {tv[0][0]} {tv_mode[0]} (main) + {hand_conn} {hand_mode[0]}')
+
+
+def tv_only():
+    try:
+        os.remove(FLAG)
+    except FileNotFoundError:
+        pass
+    serial, builtin, external, logical = screens()
+    if not external:
+        return
+    active = {mon[0] for lm in logical for mon in lm[5]}
+    if not active & {m[0][0] for m in builtin}:
+        return
+    tv = external[0]
+    apply(serial, [(0, 0, 1.0, 0, True, [(tv[0][0], pick_mode(tv[1])[0], {})])])
+    print(f'cm5-displays: {tv[0][0]} only')
+
+
+def status():
+    serial, builtin, external, logical = screens()
+    for m in builtin + external:
+        cur = next((x[0] for x in m[1] if x[6].get('is-current')), 'off')
+        print(f'{m[0][0]:8} {"handheld" if m in builtin else "external":8} {cur}')
+    print('dual flag:', 'set' if os.path.exists(FLAG) else 'not set')
+
+
+if __name__ == '__main__':
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ''
+    if cmd == 'dual':
+        dual()
+    elif cmd == 'tv':
+        tv_only()
+    elif cmd == 'status':
+        status()
+    else:
+        sys.exit(__doc__)

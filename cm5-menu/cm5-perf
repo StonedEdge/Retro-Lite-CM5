@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""Root helper for the CM5 quick menu: CPU/GPU limits, governors and the gyro.
+
+The menu runs it with sudo (rule in /etc/sudoers.d/cm5-perf), so it accepts
+nothing it has not checked: frequencies must be in the hardware's own list and
+governors in the kernel's list of available ones.
+
+GPU rule: the 1.3 GHz table entry ("boost") is allowed while docked, while
+the charger is connected, or on battery down to BOOST_MIN_BATTERY percent;
+otherwise the GPU is capped at the 1.0 GHz entry. With the gpu-oc-1300
+overlay these are voltage levels rather than clock rates (the GPU's real speed
+follows its voltage). The cap is worked out from the state right now, on every
+call, so a boost limit can never outlast its reason: the menu calls "clamp"
+when the screens, the charger or the battery level change it, and the boot
+service calls it before anything else starts.
+
+  cm5-perf apply [big=KHZ] [little=KHZ] [gpu=HZ] [cpugov=NAME] [gpugov=NAME] [memgov=NAME]
+  cm5-perf cores big=N little=N
+                           how many cores of each cluster stay on (1-4 each;
+                           cpu0, the first small core, is always on)
+  cm5-perf clamp           lower the GPU limit to the current cap if above it
+  cm5-perf gyro on|off     start or stop evdevhook2 (the built-in gyro server)
+  cm5-perf status
+"""
+import glob, json, os, signal, subprocess, sys, time
+
+CPUFREQ = '/sys/devices/system/cpu/cpufreq'
+CLUSTERS = {'little': ['policy0'], 'big': ['policy4', 'policy6']}
+GPU = '/sys/class/devfreq/fb000000.gpu'
+DMC = '/sys/class/devfreq/dmc'   # the memory controller
+GPU_CAP_HANDHELD = 1_000_000_000
+GPU_CAP_DOCKED = 1_300_000_000
+# The firmware's GPU clock does not go above this; higher entries only raise the voltage.
+FIRMWARE_MAX = 1_000_000_000
+STATE = '/run/cm5-perf'
+POWER = '/sys/class/power_supply'
+BOOST_MIN_BATTERY = 40   # percent; the handheld keeps boost down to this level
+GYRO = 'evdevhook2'
+
+
+def read(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+def write(path, value):
+    with open(path, 'w') as f:
+        f.write(str(value))
+
+
+def docked():
+    """An HDMI or DP screen is connected (the rule eden-pads and the menu use)."""
+    for status in glob.glob('/sys/class/drm/card*-*/status'):
+        conn = os.path.basename(os.path.dirname(status)).split('-', 1)[1]
+        if conn.startswith(('HDMI', 'DP')):
+            try:
+                if read(status) == 'connected':
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def charger_online():
+    for online in glob.glob(f'{POWER}/*/online'):
+        try:
+            if read(os.path.join(os.path.dirname(online), 'type')) != 'Battery' and read(online) == '1':
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def battery_percent():
+    try:
+        return int(read(f'{POWER}/battery/capacity'))
+    except (OSError, ValueError):
+        return None
+
+
+def boost_allowed():
+    """Docked, on the charger, or the battery at BOOST_MIN_BATTERY or above
+    (the menu uses the same rule)."""
+    if docked() or charger_online():
+        return True
+    pct = battery_percent()
+    return pct is not None and pct >= BOOST_MIN_BATTERY
+
+
+def gpu_cap():
+    return GPU_CAP_DOCKED if boost_allowed() else GPU_CAP_HANDHELD
+
+
+def gpu_freqs():
+    return sorted(int(x) for x in read(f'{GPU}/available_frequencies').split())
+
+
+def policy_active(policy):
+    """A cpufreq policy accepts changes only while one of its cores is on."""
+    try:
+        return bool(read(f'{CPUFREQ}/{policy}/affected_cpus'))
+    except OSError:
+        return False
+
+
+def cpu_freqs(policy):
+    return sorted(int(x) for x in read(f'{CPUFREQ}/{policy}/scaling_available_frequencies').split())
+
+
+def set_gpu_max(hz):
+    """Highest available frequency at or below both `hz` and the cap.
+
+    The firmware's GPU clock tops out at 1.0 GHz; entries above it only raise
+    the voltage (the real clock follows the voltage). Measured on the handheld:
+    - 900 MHz -> 1.3 GHz entry directly fails: the clock framework asks the
+      firmware for more than it allows, the change is dropped, and the GPU
+      stays at 900 MHz and 0.7875 V while the limit says 1.3 GHz.
+    - 900 MHz -> 1.0 GHz -> 1.3 GHz works: the clock is set to 1.0 GHz first,
+      then the 1.3 GHz entry only raises the voltage (1.05 V, 1.31 GHz real).
+    After a boot the clock can also sit wrong while the driver reports the
+    right entry. So a target at or above 1.0 GHz always goes through the
+    highest entry below 1.0 GHz (a real clock change) and the 1.0 GHz entry.
+    """
+    freqs = gpu_freqs()
+    allowed = [f for f in freqs if f <= min(hz, gpu_cap())]
+    if not allowed:
+        sys.exit(f'cm5-perf: no GPU frequency at or below {hz}')
+    target = allowed[-1]
+    steps = [target]
+    if target >= FIRMWARE_MAX:
+        below = [f for f in freqs if f < FIRMWARE_MAX]
+        steps = ([below[-1]] if below else []) + ([FIRMWARE_MAX] if FIRMWARE_MAX in freqs and target > FIRMWARE_MAX else []) + [target]
+    for i, f in enumerate(steps):
+        if i:
+            time.sleep(0.3)
+        write(f'{GPU}/max_freq', f)
+    return target
+
+
+def apply(args):
+    want = {}
+    for a in args:
+        k, sep, v = a.partition('=')
+        if not sep or k not in ('big', 'little', 'gpu', 'cpugov', 'gpugov', 'memgov'):
+            sys.exit(f'cm5-perf: bad argument {a!r}')
+        want[k] = v
+    done = []
+    for cluster in ('big', 'little'):
+        if cluster in want:
+            khz = int(want[cluster])
+            policies = [p for p in CLUSTERS[cluster] if policy_active(p)]
+            for policy in policies:
+                if khz not in cpu_freqs(policy):
+                    sys.exit(f'cm5-perf: {khz} kHz is not a {cluster} cluster frequency')
+            for policy in policies:
+                write(f'{CPUFREQ}/{policy}/scaling_max_freq', khz)
+            done.append(f'{cluster}={khz}')
+    if 'cpugov' in want:
+        gov = want['cpugov']
+        policies = [p for p in CLUSTERS['little'] + CLUSTERS['big'] if policy_active(p)]
+        for policy in policies:
+            if gov not in read(f'{CPUFREQ}/{policy}/scaling_available_governors').split():
+                sys.exit(f'cm5-perf: CPU governor {gov!r} not available')
+        for policy in policies:
+            write(f'{CPUFREQ}/{policy}/scaling_governor', gov)
+        done.append(f'cpugov={gov}')
+    if 'gpugov' in want:
+        gov = want['gpugov']
+        if gov not in read(f'{GPU}/available_governors').split():
+            sys.exit(f'cm5-perf: GPU governor {gov!r} not available')
+        write(f'{GPU}/governor', gov)
+        done.append(f'gpugov={gov}')
+    if 'memgov' in want:
+        gov = want['memgov']
+        if gov not in read(f'{DMC}/available_governors').split():
+            sys.exit(f'cm5-perf: memory governor {gov!r} not available')
+        write(f'{DMC}/governor', gov)
+        done.append(f'memgov={gov}')
+    if 'gpu' in want:
+        done.append(f'gpu={set_gpu_max(int(want["gpu"]))}')
+    print('cm5-perf:', ' '.join(done))
+
+
+LITTLE_CPUS = [0, 1, 2, 3]
+BIG_CPUS = [4, 5, 6, 7]
+
+
+def cores(args):
+    """Turn cores off for light games (saves power), or back on. The first
+    `big` A76 and `little` A55 cores stay on. A cluster's cores that come back
+    on get its policy's current limits and governor."""
+    want = {}
+    for a in args:
+        k, sep, v = a.partition('=')
+        if not sep or k not in ('big', 'little') or not v.isdigit() or not 1 <= int(v) <= 4:
+            sys.exit(f'cm5-perf: bad argument {a!r} (big=1-4 little=1-4)')
+        want[k] = int(v)
+    for cluster, cpus in (('little', LITTLE_CPUS), ('big', BIG_CPUS)):
+        n = want.get(cluster, 4)
+        # On first, then off, so a cluster never goes empty in between.
+        for i, cpu in enumerate(cpus):
+            path = f'/sys/devices/system/cpu/cpu{cpu}/online'
+            if i < n and os.path.exists(path) and read(path) != '1':
+                write(path, 1)
+        for i, cpu in enumerate(cpus):
+            path = f'/sys/devices/system/cpu/cpu{cpu}/online'
+            if i >= n and os.path.exists(path) and read(path) != '0':
+                write(path, 0)
+    print(f'cm5-perf: cores big={want.get("big", 4)} little={want.get("little", 4)} on; '
+          f'online {read("/sys/devices/system/cpu/online")}')
+
+
+def clamp():
+    cur = int(read(f'{GPU}/max_freq'))
+    cap = gpu_cap()
+    if cur > cap:
+        print(f'cm5-perf: GPU limit {cur} -> {set_gpu_max(cap)} ({"boost" if cap == GPU_CAP_DOCKED else "no boost"})')
+
+
+def gyro_pid():
+    for comm in glob.glob('/proc/[0-9]*/comm'):
+        try:
+            if read(comm) == GYRO:
+                return int(comm.split('/')[2])
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def gyro(on):
+    """Stop or start evdevhook2.
+
+    If a systemd unit runs it, the unit is stopped and started. Otherwise its
+    command line is saved when it is stopped and run again to start it.
+    """
+    os.makedirs(STATE, exist_ok=True)
+    saved = f'{STATE}/gyro.json'
+    pid = gyro_pid()
+    if not on:
+        if pid is None:
+            return
+        unit = None
+        try:
+            cg = read(f'/proc/{pid}/cgroup').split('/')[-1]
+            if cg.endswith('.service'):
+                unit = cg
+        except OSError:
+            pass
+        argv = read(f'/proc/{pid}/cmdline').split('\0')
+        with open(saved, 'w') as f:
+            json.dump({'unit': unit, 'argv': [a for a in argv if a],
+                       'exe': os.readlink(f'/proc/{pid}/exe'),
+                       'cwd': os.readlink(f'/proc/{pid}/cwd')}, f)
+        if unit:
+            subprocess.run(['systemctl', 'stop', unit], check=False)
+        else:
+            os.kill(pid, signal.SIGTERM)
+        print('cm5-perf: gyro off')
+        return
+    if pid is not None:
+        return
+    try:
+        with open(saved) as f:
+            info = json.load(f)
+    except (OSError, ValueError):
+        sys.exit('cm5-perf: gyro was not stopped by the menu, so its command is unknown')
+    if info.get('unit'):
+        subprocess.run(['systemctl', 'start', info['unit']], check=False)
+    else:
+        subprocess.Popen(info['argv'], executable=info.get('exe'), cwd=info.get('cwd') or '/', start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print('cm5-perf: gyro on')
+
+
+def status():
+    out = {'docked': docked(), 'charger': charger_online(), 'battery': battery_percent(),
+           'boost': boost_allowed(), 'gpu_cap': gpu_cap(), 'gyro': gyro_pid() is not None,
+           'gpu': {k: read(f'{GPU}/{k}') for k in ('governor', 'cur_freq', 'max_freq', 'available_frequencies')},
+           'memory': {k: read(f'{DMC}/{k}') for k in ('governor', 'cur_freq')}}
+    for cluster, policies in CLUSTERS.items():
+        p = f'{CPUFREQ}/{policies[0]}'
+        out[cluster] = {k: read(f'{p}/{k}') for k in ('scaling_governor', 'scaling_cur_freq', 'scaling_max_freq')}
+    print(json.dumps(out, indent=1))
+
+
+if __name__ == '__main__':
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    cmd, rest = sys.argv[1], sys.argv[2:]
+    if cmd == 'apply':
+        apply(rest)
+    elif cmd == 'clamp':
+        clamp()
+    elif cmd == 'cores':
+        cores(rest)
+    elif cmd == 'gyro' and rest in (['on'], ['off']):
+        gyro(rest[0] == 'on')
+    elif cmd == 'status':
+        status()
+    else:
+        sys.exit(__doc__)

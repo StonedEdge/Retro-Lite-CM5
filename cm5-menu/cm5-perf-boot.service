@@ -1,0 +1,10 @@
+[Unit]
+Description=CM5 quick menu: hold the GPU to the handheld limit until the session decides
+After=systemd-udevd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/cm5-perf clamp
+
+[Install]
+WantedBy=multi-user.target

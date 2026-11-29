@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Ryujinx's player 1 controller arguments for the controller in use now.
+
+The ES-DE start scripts run Ryujinx with $(ryujinx-pad) in place of a fixed
+--input-id-1, so an external controller is used whenever one is connected:
+
+  Switch 2 controller (through the nso-gc bridge)
+      --input-id-1 <its id> --input-profile-1 Switch2_Pro
+  another gamepad (not the built-in one)
+      --input-id-1 <its id>           (Ryujinx's default layout)
+  otherwise the Retro Lite CM5 built-in pad
+      --input-id-1 0-00000003-cafe-0000-0550-000011010000
+
+Ryujinx names an SDL controller "<n>-<GUID>", the GUID written as a .NET
+Guid of SDL's 16 GUID bytes (bus, CRC, vendor, 0, product, 0, version, 0)
+with the CRC set to 0; n counts earlier controllers with the same GUID.
+The same is built here from what the kernel reports for the device.
+  ryujinx-pad --list   shows every gamepad found and its id
+"""
+import glob, os, sys
+
+BUILTIN = '0-00000003-cafe-0000-0550-000011010000'
+BUILTIN_ID = (0xcafe, 0x5005)
+SWITCH2_PROFILE = 'Switch2_Pro'
+BTN_SOUTH, BTN_START = 304, 315
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def has_key(dev, code):
+    """Whether the device reports key `code` (from its capabilities bitmap)."""
+    words = read(f'{dev}/capabilities/key').split()
+    bits = 0
+    for w in words:  # highest word first
+        bits = (bits << 64) | int(w, 16)
+    return bool(bits >> code & 1)
+
+
+def ryujinx_id(bus, vendor, product, version, index=0):
+    le = lambda v: f'{v & 0xff:02x}{v >> 8 & 0xff:02x}'
+    return f'{index}-0000{bus:04x}-{vendor:04x}-0000-{le(product)}-0000{le(version)}0000'
+
+
+def gamepads():
+    pads = []
+    for dev in sorted(glob.glob('/sys/class/input/input*'), key=lambda p: int(p.rsplit('input', 1)[1])):
+        name, phys = read(f'{dev}/name'), read(f'{dev}/phys')
+        if name.endswith(('IMU', 'Motion Sensors')) or not (has_key(dev, BTN_SOUTH) and has_key(dev, BTN_START)):
+            continue
+        try:
+            ids = [int(read(f'{dev}/id/{k}') or '0', 16) for k in ('bustype', 'vendor', 'product', 'version')]
+        except ValueError:
+            continue
+        pads.append(dict(name=name, phys=phys, ids=ids))
+    # Same GUID twice: the second is index 1, and so on.
+    seen = {}
+    for p in pads:
+        key = tuple(p['ids'])
+        p['id'] = ryujinx_id(*p['ids'], index=seen.get(key, 0))
+        seen[key] = seen.get(key, 0) + 1
+    return pads
+
+
+def choose():
+    pads = gamepads()
+    switch2 = [p for p in pads if p['phys'].startswith('ngc/')]
+    if switch2:
+        return ['--input-id-1', switch2[0]['id'], '--input-profile-1', SWITCH2_PROFILE]
+    other = [p for p in pads if tuple(p['ids'][1:3]) != BUILTIN_ID]
+    if other:
+        return ['--input-id-1', other[0]['id']]
+    return ['--input-id-1', BUILTIN]
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--list']:
+        for p in gamepads():
+            print(f"{p['id']}  {p['name']}  ({p['phys'] or 'no phys'})")
+        print('chosen:', ' '.join(choose()))
+    else:
+        print(' '.join(choose()))

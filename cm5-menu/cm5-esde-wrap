@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Route ES-DE's commands for some systems through cm5-launch.
+
+Rewrites ~/ES-DE/custom_systems/es_systems.xml line by line (comments and
+layout stay as they are; a copy is kept as es_systems.xml.pre-cm5):
+
+  <command label="X">%PRECOMMAND_MANGOHUD% %EMULATOR_Y% %ROM%</command>
+becomes
+  <command label="X">%PRECOMMAND_MANGOHUD% /home/USER/bin/cm5-launch SYSTEM %ROM% -- %EMULATOR_Y% %ROM%</command>
+
+ES-DE's MangoHud precommand stays first, as ES-DE expects it, and starts the
+launcher; the emulator inherits MangoHud from it exactly as before.
+
+Labels stay the same, so the emulator chosen per system and per game in ES-DE
+still matches. PSP uses ES-DE's built-in system, so a psp system with the same
+labels as the built-in one is added. Running it again changes nothing;
+--undo puts the saved copy back. Restart ES-DE afterwards.
+"""
+import os, re, shutil, sys
+
+SYSTEMS = ('switch', 'ps2', 'psp', 'n3ds', 'nds')
+HOME = os.path.expanduser('~')
+XML = f'{HOME}/ES-DE/custom_systems/es_systems.xml'
+BACKUP = XML + '.pre-cm5'
+LAUNCH = f'{HOME}/bin/cm5-launch'
+
+# ES-DE's built-in PSP system, as a custom system (same labels).
+PSP = f'''    <system>
+        <name>psp</name>
+        <fullname>Sony PlayStation Portable</fullname>
+        <path>%ROMPATH%/psp</path>
+        <extension>.elf .ELF .iso .ISO .cso .CSO .prx .PRX .pbp .PBP .chd .CHD .7z .7Z .zip .ZIP</extension>
+        <command label="PPSSPP">{LAUNCH} psp %ROM% -- %EMULATOR_RETROARCH% -L %CORE_RETROARCH%/ppsspp_libretro.so %ROM%</command>
+        <command label="PPSSPP (Standalone)">{LAUNCH} psp %ROM% -- %EMULATOR_PPSSPP% %ROM%</command>
+        <platform>psp</platform>
+        <theme>psp</theme>
+    </system>
+'''
+
+
+def main():
+    if '--undo' in sys.argv:
+        shutil.copy2(BACKUP, XML)
+        print('restored', XML)
+        return
+    text = open(XML).read()
+    if not os.path.exists(BACKUP):
+        shutil.copy2(XML, BACKUP)
+    out, system, changed = [], None, 0
+    for line in text.split('\n'):
+        m = re.search(r'<name>([^<]+)</name>', line)
+        if m:
+            system = m.group(1).strip()
+        m = re.match(r'(\s*<command label="[^"]*">)(.*)(</command>\s*)$', line)
+        if m and system in SYSTEMS:
+            cmd = m.group(2).strip()
+            # An earlier version of this script ran MangoHud from the launcher
+            # ("cm5-launch --mangohud"); ES-DE's own precommand works, so
+            # those lines are converted back to it.
+            old = f'{LAUNCH} --mangohud {system} %ROM% -- '
+            if cmd.startswith(old):
+                cmd = '%PRECOMMAND_MANGOHUD% ' + cmd[len(old):]
+            elif LAUNCH in cmd:
+                out.append(line)
+                continue
+            pre = ''
+            if cmd.startswith('%PRECOMMAND_MANGOHUD%'):
+                cmd, pre = cmd[len('%PRECOMMAND_MANGOHUD%'):].strip(), '%PRECOMMAND_MANGOHUD% '
+            line = f'{m.group(1)}{pre}{LAUNCH} {system} %ROM% -- {cmd}{m.group(3)}'
+            changed += 1
+        if '</system>' in line:
+            system = None
+        out.append(line)
+    text = '\n'.join(out)
+    if '<name>psp</name>' not in text:
+        text = text.replace('</systemList>', PSP + '</systemList>', 1)
+        changed += 1
+    open(XML, 'w').write(text)
+    print(f'{changed} commands changed in {XML} (copy of the original: {BACKUP}); restart ES-DE')
+
+
+if __name__ == '__main__':
+    main()

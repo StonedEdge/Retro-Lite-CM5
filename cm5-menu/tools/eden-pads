@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Assign Eden's players to the controllers that are connected right now.
+
+Docked:   players 1, 2, 3 ... get the connected controllers in the order they
+          connected. Each one uses the input profile for its kind (the KINDS
+          table below), with the SDL port rewritten so that two controllers of
+          the same kind do not both point at the first one.
+Handheld: player 1 (and Eden's handheld slot) use the "handheld" profile and
+          every other player is disconnected.
+
+Usage: eden-pads [auto|docked|handheld] [--dry-run]
+  auto (the default) counts the handheld as docked when an HDMI or DP screen
+  is connected.
+
+Only player_N_* lines in the [Controls] section of qt-config.ini change.
+Everything else in the file is left byte for byte as it was. A copy of the
+file from before the first run is kept as qt-config.ini.padbak.
+"""
+import json, os, re, sys
+from pathlib import Path
+
+HOME = Path.home()
+EDEN = HOME / '.config/eden'
+CONFIG = EDEN / 'qt-config.ini'
+PROFILES = EDEN / 'input'
+NGC_CONFIG = HOME / '.config/nso-gc/config.json'
+HANDHELD_SLOT = 8      # Eden keeps the handheld controller in player_8_*
+MAX_PLAYERS = 8
+
+# (vendor, product, profile names, comes from the Switch 2 bridge). A profile
+# records the controller's SDL GUID, which depends on vendor and product, so
+# each kind needs a profile made with that kind of controller.
+KINDS = [
+    (0x057e, 0x2069, ['switch2'], True),    # Pro Controller 2, through the bridge
+    (0x057e, 0x2073, ['gamecube'], True),   # NSO GameCube, through the bridge
+    (0x057e, 0x2009, ['pro'], False),                         # Switch Pro Controller (hid-nintendo)
+]
+# Docked with nothing connected: player 1 gets the first of these that exists,
+# so a controller turned on after Eden starts still works on player 1.
+FALLBACK = ['switch2', 'pro']
+
+
+def log(*a):
+    print('eden-pads:', *a, flush=True)
+
+
+def eden_running():
+    for p in Path('/proc').iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            comm = (p / 'comm').read_text().strip()
+        except OSError:
+            continue
+        if comm.startswith('eden') and comm not in ('eden-pads', 'eden-profile', 'eden-es.sh'):
+            return True
+    return False
+
+
+def is_docked():
+    for status in Path('/sys/class/drm').glob('card*-*/status'):
+        conn = status.parent.name.split('-', 1)[1]
+        if conn.startswith(('DP', 'HDMI')):
+            try:
+                if status.read_text().strip() == 'connected':
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def read_hex(path):
+    try:
+        return int(path.read_text().strip(), 16)
+    except (OSError, ValueError):
+        return -1
+
+
+def dsu_slots():
+    """Bridge MAC -> DSU slot (the bridge serves motion on slot player-1)."""
+    try:
+        data = json.loads(NGC_CONFIG.read_text())
+    except (OSError, ValueError):
+        return {}
+    out = {}
+    for i, c in enumerate(data.get('controllers', [])):
+        out[c['mac'].upper()] = max(0, min(3, int(c.get('player', i + 1)) - 1))
+    return out
+
+
+def connected_pads():
+    """Known controllers, oldest connection first.
+
+    The kernel numbers input devices with a counter that only goes up, so the
+    number in inputNN is the connection order. Motion-only nodes (the "IMU"
+    devices that hid-nintendo and the bridge create next to each pad) are
+    skipped because Eden does not see them as controllers.
+    """
+    slots = dsu_slots()
+    pads = []
+    for dev in Path('/sys/class/input').glob('input*'):
+        try:
+            num = int(dev.name[5:])
+            name = (dev / 'name').read_text().strip()
+            phys = (dev / 'phys').read_text().strip()
+        except (OSError, ValueError):
+            continue
+        if name.endswith('IMU') or not list(dev.glob('event*')):
+            continue
+        vid, pid = read_hex(dev / 'id/vendor'), read_hex(dev / 'id/product')
+        for kvid, kpid, profiles, bridge in KINDS:
+            if (vid, pid) != (kvid, kpid) or bridge != phys.startswith('ngc/'):
+                continue
+            mac = phys[4:].upper() if bridge else ''
+            pads.append(dict(num=num, name=name, vid=vid, pid=pid, profiles=profiles,
+                             dsu=slots.get(mac)))
+    pads.sort(key=lambda p: p['num'])
+    return pads
+
+
+def read_profile(name):
+    """[Controls] lines of an Eden input profile, as (key, raw value) pairs."""
+    path = PROFILES / f'{name}.ini'
+    if not path.is_file():
+        return None
+    out, section = [], None
+    for line in path.read_text(encoding='utf-8').splitlines():
+        s = line.strip()
+        if s.startswith('['):
+            section = s
+        elif section == '[Controls]' and '=' in line:
+            k, v = line.split('=', 1)
+            if k.split('\\')[0] not in ('connected', 'profile_name'):
+                out.append((k, v))
+    return out
+
+
+def retarget(value, port=None, dsu=None):
+    """Point a binding at SDL port `port` and DSU slot `dsu`.
+
+    A value holds one or more binding strings such as
+    "engine:sdl,port:0,guid:...,button:1"; Eden tells two controllers with the
+    same GUID apart by port only.
+
+    Eden numbers CemuHook pads across all its UDP servers, four per server
+    (pad 4 is slot 0 of the second server), so only the slot within the
+    server is replaced and the server part of the number is kept.
+    """
+    def fix(m):
+        s = m.group(0)
+        if port is not None and 'engine:sdl' in s:
+            s = re.sub(r'(?<![a-z_])port:\d+', f'port:{port}', s)
+        if dsu is not None and 'engine:cemuhookudp' in s:
+            s = re.sub(r'(?<![a-z_])pad:(\d+)',
+                       lambda p: f'pad:{int(p.group(1)) // 4 * 4 + dsu}', s)
+        return s
+    return re.sub(r'engine:[^"]*', fix, value)
+
+
+def player_lines(i, profile, name, connected, port=None, dsu=None, force_type=None):
+    lines = {}
+    for k, v in profile:
+        if force_type is not None and k == 'type':
+            v = str(force_type)
+        lines[f'player_{i}_{k}'] = retarget(v, port, dsu)
+    lines[f'player_{i}_connected'] = 'true' if connected else 'false'
+    lines[f'player_{i}_connected\\default'] = 'false'
+    if name:
+        lines[f'player_{i}_profile_name'] = name
+        lines[f'player_{i}_profile_name\\default'] = 'false'
+    return lines
+
+
+def apply(changes, dry_run):
+    text = CONFIG.read_text(encoding='utf-8')
+    nl = '\r\n' if '\r\n' in text else '\n'
+    lines = text.split(nl)
+    try:
+        start = lines.index('[Controls]')
+    except ValueError:
+        sys.exit('eden-pads: no [Controls] section in ' + str(CONFIG))
+    end = next((j for j in range(start + 1, len(lines)) if lines[j].startswith('[')), len(lines))
+    while end > start + 1 and lines[end - 1] == '':
+        end -= 1
+    pending = dict(changes)
+    changed = 0
+    for j in range(start + 1, end):
+        k, sep, v = lines[j].partition('=')
+        if sep and k in pending:
+            new = f'{k}={pending.pop(k)}'
+            if new != lines[j]:
+                lines[j] = new
+                changed += 1
+    # Keys the file did not have yet go at the end of [Controls].
+    extra = [f'{k}={v}' for k, v in pending.items()]
+    lines[end:end] = extra
+    changed += len(extra)
+    if dry_run:
+        log(f'dry run: {changed} lines would change')
+        return
+    if not changed:
+        log('config already matches')
+        return
+    backup = CONFIG.with_name(CONFIG.name + '.padbak')
+    if not backup.exists():
+        backup.write_text(text, encoding='utf-8')
+    tmp = CONFIG.with_name(CONFIG.name + '.padtmp')
+    tmp.write_text(nl.join(lines), encoding='utf-8')
+    os.replace(tmp, CONFIG)
+    log(f'{changed} lines changed')
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    dry_run = '--dry-run' in sys.argv
+    mode = args[0] if args else 'auto'
+    if mode not in ('auto', 'docked', 'handheld'):
+        sys.exit(__doc__)
+    if mode == 'auto':
+        mode = 'docked' if is_docked() else 'handheld'
+    if eden_running() and not dry_run:
+        sys.exit('eden-pads: Eden is running; close it first (its settings are saved on exit)')
+    if not CONFIG.is_file():
+        sys.exit(f'eden-pads: {CONFIG} not found')
+
+    changes = {}
+    if mode == 'handheld':
+        prof = read_profile('handheld')
+        if prof is None:
+            sys.exit(f'eden-pads: {PROFILES}/handheld.ini not found')
+        changes.update(player_lines(0, prof, 'handheld', True))
+        changes.update(player_lines(HANDHELD_SLOT, prof, '', True))
+        for i in range(1, MAX_PLAYERS):
+            changes[f'player_{i}_connected'] = 'false'
+            changes[f'player_{i}_connected\\default'] = 'false'
+        log('handheld: player 1 = built-in controls')
+    else:
+        assigned = []
+        seen = {}          # (vid, pid) -> how many of that kind came before
+        for pad in connected_pads():
+            name = next((n for n in pad['profiles'] if (PROFILES / f'{n}.ini').is_file()), None)
+            if name is None:
+                log(f"skipped {pad['name']}: no profile named {' or '.join(pad['profiles'])}")
+                continue
+            key = (pad['vid'], pad['pid'])
+            port = seen.get(key, 0)
+            seen[key] = port + 1
+            assigned.append((pad, name, port))
+            if len(assigned) == MAX_PLAYERS:
+                break
+        if not assigned:
+            name = next((n for n in FALLBACK if (PROFILES / f'{n}.ini').is_file()), None)
+            if name is None:
+                sys.exit('eden-pads: no controller connected and no switch2/pro profile')
+            log(f'docked: no controller connected, player 1 = {name} profile')
+            assigned = [(None, name, 0)]
+        for i, (pad, name, port) in enumerate(assigned):
+            prof = read_profile(name)
+            ptype = next((v for k, v in prof if k == 'type'), '0')
+            changes.update(player_lines(i, prof, name, True, port=port,
+                                        dsu=pad['dsu'] if pad else None,
+                                        force_type=0 if ptype == '4' else None))
+            if pad:
+                log(f"docked: player {i + 1} = {pad['name']} ({name} profile, port {port})")
+        for i in range(len(assigned), MAX_PLAYERS):
+            changes[f'player_{i}_connected'] = 'false'
+            changes[f'player_{i}_connected\\default'] = 'false'
+        changes[f'player_{HANDHELD_SLOT}_connected'] = 'false'
+        changes[f'player_{HANDHELD_SLOT}_connected\\default'] = 'false'
+    apply(changes, dry_run)
+
+
+if __name__ == '__main__':
+    main()
