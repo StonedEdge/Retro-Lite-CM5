@@ -1,0 +1,12 @@
+[Unit]
+Description=CM5 quick menu: controller input (hold Select+Start)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/bin/cm5-menu-input
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

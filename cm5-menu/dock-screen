@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+# Plugged in: external screen only, sound to the monitor, start ES-DE.
+# Unplugged: GNOME restores the internal screen; sound back to the speakers.
+#
+# While $XDG_RUNTIME_DIR/cm5-dual exists (written by cm5-displays for the
+# dual-screen 3DS mode), the internal screen is left on next to the external
+# one. Unplugging removes that flag.
+import glob, os, shutil, subprocess
+from gi.repository import Gio, GLib
+
+SPEAKERS = 'alsa_output.platform-wm8960-sound.stereo-fallback'
+DP_SINK = 'alsa_output.platform-dp0-sound.stereo-fallback'
+HDMI_SINK = 'alsa_output.platform-hdmi0-sound.stereo-fallback'
+DUAL_FLAG = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}', 'cm5-dual')
+
+bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+NAME = 'org.gnome.Mutter.DisplayConfig'
+PATH = '/org/gnome/Mutter/DisplayConfig'
+docked = None
+
+def call(method, args=None):
+    return bus.call_sync(NAME, PATH, NAME, method, args, None, Gio.DBusCallFlags.NONE, -1, None).unpack()
+
+def set_audio(sink):
+    subprocess.run(['pactl', 'set-default-sink', sink])
+    out = subprocess.run(['pactl', 'list', 'short', 'sink-inputs'], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        subprocess.run(['pactl', 'move-sink-input', line.split()[0], sink])
+    print('dock-screen: audio ->', sink)
+    return False
+
+def find_esde():
+    p = shutil.which('es-de')
+    if p:
+        return p
+    for pat in ('~/Applications/*ES-DE*.AppImage', '~/*ES-DE*.AppImage',
+                '~/Downloads/*ES-DE*.AppImage', '~/Desktop/*ES-DE*.AppImage'):
+        found = sorted(glob.glob(os.path.expanduser(pat)))
+        if found:
+            return found[-1]
+    return None
+
+def start_esde():
+    if subprocess.run(['pgrep', '-fi', 'es-de'], stdout=subprocess.DEVNULL).returncode == 0:
+        return False
+    cmd = find_esde()
+    print('dock-screen: starting', cmd)
+    if cmd:
+        subprocess.Popen([cmd], start_new_session=True, env=dict(os.environ, SDL_VIDEODRIVER='wayland'),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return False
+
+def update():
+    global docked
+    try:
+        serial, monitors, logical, _ = call('GetCurrentState')
+        builtin = {m[0][0] for m in monitors if m[2].get('is-builtin')}
+        external = [m for m in monitors if not m[2].get('is-builtin')]
+        if not external:
+            if docked is not False:
+                docked = False
+                if os.path.exists(DUAL_FLAG):
+                    os.remove(DUAL_FLAG)
+                set_audio(SPEAKERS)
+                subprocess.run(['sudo', '-n', '/usr/local/bin/internal-pad', 'on'])
+                subprocess.run([os.path.expanduser('~/bin/eden-pads'), 'handheld'])
+            return False
+        conn, modes = external[0][0][0], external[0][1]
+        if docked is not True:
+            docked = True
+            subprocess.run(['sudo', '-n', '/usr/local/bin/internal-pad', 'off'])
+            subprocess.run([os.path.expanduser('~/bin/eden-pads'), 'docked'])
+            GLib.timeout_add(1500, set_audio, DP_SINK if conn.startswith('DP') else HDMI_SINK)
+        active = {mon[0] for lm in logical for mon in lm[5]}
+        if not (active & builtin):
+            return False
+        # Dual-screen mode: the internal screen is meant to be on.
+        if os.path.exists(DUAL_FLAG):
+            return False
+        mode = (next((m for m in modes if m[6].get('is-current')), None)
+                or next((m for m in modes if m[6].get('is-preferred')), modes[0]))
+        config = [(0, 0, 1.0, 0, True, [(conn, mode[0], {})])]
+        call('ApplyMonitorsConfig',
+             GLib.Variant('(uua(iiduba(ssa{sv}))a{sv})', (serial, 1, config, {})))
+        GLib.timeout_add(2000, start_esde)
+    except Exception as e:
+        print('dock-screen:', e)
+    return False
+
+bus.signal_subscribe(NAME, NAME, 'MonitorsChanged', PATH, None, Gio.DBusSignalFlags.NONE,
+                     lambda *a: GLib.timeout_add(500, update))
+update()
+GLib.MainLoop().run()

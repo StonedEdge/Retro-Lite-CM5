@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Updates the ES-DE Ryujinx start scripts (~/ES-DE/scripts/start-ryujinx-*.sh)
+for the CM5 menu. Running it again changes nothing.
+
+- Player 1's controller comes from ryujinx-pad (the Switch 2 controller or
+  another external pad when one is connected, else the built-in pad) instead
+  of the built-in pad's fixed id.
+- The resolution is ${RYUJINX_RES_SCALE:-<the script's own value>}, so a
+  per-game resolution from the menu wins and the script's value stays the
+  default. A script without --resolution-scale gets 1 as its default.
+
+Each script is copied to <name>.pre-cm5 before its first change.
+"""
+import glob, os, re, shutil
+
+PAD = '$(/home/retrolite/bin/ryujinx-pad)'
+FIXED_ID = re.compile(r"--input-id-1\s+'?0-00000003-cafe-0000-0550-000011010000'?")
+SCALE = re.compile(r'--resolution-scale\s+([0-9.]+)(?=\s)')
+
+for path in sorted(glob.glob(os.path.expanduser('~/ES-DE/scripts/start-ryujinx-*.sh'))):
+    text = open(path).read()
+    new = FIXED_ID.sub(PAD, text)
+    if 'RYUJINX_RES_SCALE' not in new:
+        if SCALE.search(new):
+            new = SCALE.sub(r'--resolution-scale ${RYUJINX_RES_SCALE:-\1}', new)
+        else:
+            new = new.replace('--graphics-backend Vulkan',
+                              '--graphics-backend Vulkan --resolution-scale ${RYUJINX_RES_SCALE:-1}', 1)
+    if new == text:
+        print(f'{path}: already up to date')
+        continue
+    if not os.path.exists(path + '.pre-cm5'):
+        shutil.copy2(path, path + '.pre-cm5')
+    with open(path, 'w') as f:
+        f.write(new)
+    print(f'{path}: updated')
+    for line in new.splitlines():
+        if 'Ryujinx' in line or 'input-id' in line or 'ryujinx-pad' in line:
+            print('   ', line.strip())

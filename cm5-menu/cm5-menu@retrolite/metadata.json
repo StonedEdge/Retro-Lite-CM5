@@ -1,0 +1,7 @@
+{
+  "uuid": "cm5-menu@retrolite",
+  "name": "CM5 Quick Menu",
+  "description": "Retro Lite CM5 quick menu. Hold Select+Start for half a second to slide it in over any game; the cm5-menu-input service turns controller presses into menu input.",
+  "shell-version": ["46"],
+  "version": 37
+}

@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""Controller input for the CM5 quick menu.
+
+Watches every connected gamepad (the built-in pad, the Switch 2 bridge's pad,
+a Switch Pro Controller ...). Holding Select+Start for half a second calls
+Input("toggle") on the menu extension (com.retrolite.Menu on the session bus).
+While the menu is open, d-pad, A, B, L and R presses are sent to it instead of
+the game: the pads are grabbed, so the game sees nothing until the menu closes.
+
+Grabbing and releasing only happen when no button is held. A game would
+otherwise see a press without its release and think the button is stuck, so:
+- opening: the menu slides in at once, the grab starts when you let go of
+  Select and Start (the game sees them released);
+- closing: the grab ends once you let go of B (or Select+Start).
+
+Usage:
+  cm5-menu-input           run (the cm5-menu-input user service does this)
+  cm5-menu-input --list    show the pads it finds and print each button you
+                           press for 20 seconds, to check the A/B layout
+"""
+import fcntl, glob, os, select, struct, sys, time
+
+from gi.repository import Gio, GLib
+
+HOLD = 0.5                 # seconds Select+Start must be held
+REPEAT_DELAY = 0.35        # held d-pad: first repeat after this ...
+REPEAT_RATE = 0.09         # ... then one step every this many seconds
+RESCAN = 2.0               # look for new pads this often
+
+EV_KEY, EV_ABS = 1, 3
+ABS_X, ABS_Y = 0, 1
+ABS_HAT0X, ABS_HAT0Y = 16, 17
+# Left stick as a d-pad: past STICK_PRESS of the way out is a press; it is
+# released again only inside STICK_RELEASE, so a stick resting a little off
+# centre does not flicker.
+STICK_PRESS, STICK_RELEASE = 0.5, 0.3
+BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST = 304, 305, 307, 308
+BTN_DPAD = {544: 'up', 545: 'down', 546: 'left', 547: 'right'}
+NAMES = {304: 'BTN_SOUTH', 305: 'BTN_EAST', 306: 'BTN_C', 307: 'BTN_NORTH', 308: 'BTN_WEST',
+         309: 'BTN_Z', 310: 'BTN_TL', 311: 'BTN_TR', 312: 'BTN_TL2', 313: 'BTN_TR2',
+         314: 'BTN_SELECT', 315: 'BTN_START', 316: 'BTN_MODE', 317: 'BTN_THUMBL',
+         318: 'BTN_THUMBR', 544: 'BTN_DPAD_UP', 545: 'BTN_DPAD_DOWN', 546: 'BTN_DPAD_LEFT',
+         547: 'BTN_DPAD_RIGHT'}
+
+EVENT = struct.Struct('llHHi')
+
+
+def _ioc(direction, nr, size):
+    return (direction << 30) | (size << 16) | (ord('E') << 8) | nr
+
+
+EVIOCGID = _ioc(2, 0x02, 8)
+EVIOCGRAB = _ioc(1, 0x90, 4)
+
+
+def ioctl_buf(fd, nr, size):
+    buf = bytearray(size)
+    fcntl.ioctl(fd, _ioc(2, nr, size), buf)
+    return bytes(buf)
+
+
+def ioctl_str(fd, nr):
+    return ioctl_buf(fd, nr, 256).split(b'\0', 1)[0].decode(errors='replace')
+
+
+# ---- virtual keyboard: the menu presses emulator hotkeys through it -------
+# The menu extension writes lines such as "key F9" or "key shift+F2" to a FIFO
+# in $XDG_RUNTIME_DIR; this keyboard then presses them, and they reach the
+# focused window (the game) like real key presses. Needs write access to
+# /dev/uinput (the "input" group here).
+
+FIFO = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}', 'cm5-menu.fifo')
+# Names are Linux key names (KEY_*) in lower case. Letters and digits are the
+# key with that letter or digit on a US or Japanese keyboard; the menu's
+# on-screen keyboard picks the keys for symbols itself, by keyboard layout.
+KEYS = {'ctrl': 29, 'shift': 42, 'alt': 56, 'tab': 15, 'space': 57, 'esc': 1, 'enter': 28,
+        'insert': 110, 'home': 102, 'end': 107, 'delete': 111, 'backspace': 14,
+        'pageup': 104, 'pagedown': 109, 'up': 103, 'left': 105, 'right': 106, 'down': 108,
+        'minus': 12, 'equal': 13, 'leftbrace': 26, 'rightbrace': 27, 'semicolon': 39,
+        'apostrophe': 40, 'grave': 41, 'backslash': 43, 'comma': 51, 'dot': 52, 'slash': 53,
+        'ro': 89, 'yen': 124,
+        **{c: code for c, code in zip('qwertyuiop', range(16, 26))},
+        **{c: code for c, code in zip('asdfghjkl', range(30, 39))},
+        **{c: code for c, code in zip('zxcvbnm', range(44, 51))},
+        **{str(d): 1 + d for d in range(1, 10)}, '0': 11,
+        **{f'f{i}': 58 + i for i in range(1, 11)}, 'f11': 87, 'f12': 88}
+UI_SET_EVBIT, UI_SET_KEYBIT, UI_DEV_CREATE = 0x40045564, 0x40045565, 0x5501
+
+
+class VirtualKeyboard:
+    def __init__(self):
+        self.fd = os.open('/dev/uinput', os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, 1)  # EV_KEY
+        for code in KEYS.values():
+            fcntl.ioctl(self.fd, UI_SET_KEYBIT, code)
+        # struct uinput_user_dev: name, input_id (BUS_VIRTUAL), ff_effects_max, 4 x 64 axis ints
+        os.write(self.fd, struct.pack('80sHHHHI', b'CM5 menu keyboard', 0x06, 0x1209, 0xc35a, 1, 0) + bytes(1024))
+        fcntl.ioctl(self.fd, UI_DEV_CREATE)
+
+    def _emit(self, typ, code, val):
+        os.write(self.fd, EVENT.pack(0, 0, typ, code, val))
+
+    def press(self, combo):
+        try:
+            codes = [KEYS[k] for k in combo.lower().split('+')]
+        except KeyError:
+            log(f'unknown key in {combo!r}')
+            return
+        for c in codes:
+            self._emit(1, c, 1)
+        self._emit(0, 0, 0)
+        time.sleep(0.03)
+        for c in reversed(codes):
+            self._emit(1, c, 0)
+        self._emit(0, 0, 0)
+
+
+def open_fifo():
+    try:
+        if not os.path.exists(FIFO):
+            os.mkfifo(FIFO, 0o600)
+        rfd = os.open(FIFO, os.O_RDONLY | os.O_NONBLOCK)
+        os.open(FIFO, os.O_WRONLY | os.O_NONBLOCK)  # kept open so reads never see end-of-file
+        return rfd
+    except OSError as e:
+        log(f'command FIFO: {e}')
+        return None
+
+
+def log(*a):
+    print('cm5-menu-input:', *a, file=sys.stderr, flush=True)
+
+
+# Which key code each button sends, per kind of pad. Codes are Linux names
+# for numbers and the firmware picks them, so they need not match the label:
+# the Retro Lite CM5 built-in pad (USB cafe:5005) sends its L and R as
+# BTN_START and BTN_SELECT, and its Select and Start as BTN_Z and BTN_WEST.
+RETRO_LITE = dict(a=304, b=305, x=306, y=307, l=315, r=314, select=309, start=308)
+# The Switch 2 bridge's virtual pad (see gamepad.py in the bridge).
+NGC_BRIDGE = dict(a=304, b=305, x=308, y=307, l=310, r=311, select=314, start=315)
+# Nintendo-layout default (hid-nintendo and most others): A is the right
+# button (BTN_EAST), B the bottom one (BTN_SOUTH).
+NINTENDO = dict(a=305, b=304, x=307, y=308, l=310, r=311, select=314, start=315)
+LAYOUTS = {(0xcafe, 0x5005): RETRO_LITE}
+
+
+def layout_for(vid, pid, phys):
+    if phys.startswith('ngc/'):
+        return NGC_BRIDGE
+    return LAYOUTS.get((vid, pid), NINTENDO)
+
+
+class Pad:
+    def __init__(self, path, fd, name, phys, vid, pid):
+        self.path, self.fd, self.name, self.phys = path, fd, name, phys
+        self.vid, self.pid = vid, pid
+        self.keys = set()
+        self.hat = [0, 0]
+        self.stick = [0, 0]      # -1, 0 or 1 per axis, after the thresholds
+        self.stick_range = {}    # axis -> (centre, half range)
+        self.grabbed = False
+        self.layout = layout_for(vid, pid, phys)
+        self.select, self.start = self.layout['select'], self.layout['start']
+        self.roles = {code: role for role, code in self.layout.items() if role not in ('select', 'start')}
+
+    def idle(self):
+        return not self.keys and self.hat == [0, 0] and self.stick == [0, 0]
+
+    def stick_dir(self, axis, value):
+        """The stick's direction on one axis (-1, 0, 1), with hysteresis."""
+        centre, half = self.stick_range[axis]
+        x = (value - centre) / half if half else 0.0
+        cur = self.stick[axis]
+        if cur and abs(x) > STICK_RELEASE and (x > 0) == (cur > 0):
+            return cur
+        if abs(x) >= STICK_PRESS:
+            return 1 if x > 0 else -1
+        return 0
+
+    def combo(self):
+        return self.select in self.keys and self.start in self.keys
+
+    def action(self, code):
+        return self.roles.get(code) or BTN_DPAD.get(code)
+
+    def role(self, code):
+        """What a button is to the menu, for --list."""
+        if code == self.select:
+            return 'Select'
+        if code == self.start:
+            return 'Start'
+        return self.action(code) or '(not used)'
+
+    def grab(self, on):
+        if self.grabbed == on:
+            return
+        try:
+            fcntl.ioctl(self.fd, EVIOCGRAB, 1 if on else 0)
+            self.grabbed = on
+        except OSError as e:
+            log(f'{"grab" if on else "release"} {self.name}: {e}')
+
+
+def open_pad(path):
+    """A Pad for a gamepad event device, or None for anything else."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        name = ioctl_str(fd, 0x06)
+        try:
+            phys = ioctl_str(fd, 0x07)
+        except OSError:
+            phys = ''
+        _, vid, pid, _ = struct.unpack('4H', ioctl_buf(fd, 0x02, 8))
+        bits = ioctl_buf(fd, 0x20 + EV_KEY, 96)
+        has = lambda c: bits[c // 8] >> (c % 8) & 1
+        lay = layout_for(vid, pid, phys)
+        if has(lay['select']) and has(lay['start']) and has(lay['a']) and has(lay['b']) \
+                and not name.endswith(('IMU', 'Motion Sensors')):
+            pad = Pad(path, fd, name, phys, vid, pid)
+            # The left stick's range (EVIOCGABS: value, min, max, ...).
+            abs_bits = ioctl_buf(fd, 0x20 + EV_ABS, 8)
+            for axis in (ABS_X, ABS_Y):
+                if abs_bits[axis // 8] >> (axis % 8) & 1:
+                    _, lo, hi, *_ = struct.unpack('6i', ioctl_buf(fd, 0x40 + axis, 24))
+                    if hi > lo:
+                        pad.stick_range[axis] = ((lo + hi) / 2, (hi - lo) / 2)
+            return pad
+    except OSError:
+        pass
+    os.close(fd)
+    return None
+
+
+class Menu:
+    """Calls into the shell extension. Every reply says whether the menu is open."""
+
+    def __init__(self):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.warned = False
+
+    def send(self, action):
+        try:
+            reply = self.bus.call_sync('com.retrolite.Menu', '/com/retrolite/Menu', 'com.retrolite.Menu',
+                                       'Input', GLib.Variant('(s)', (action,)), GLib.VariantType('(b)'),
+                                       Gio.DBusCallFlags.NONE, 1000, None)
+            self.warned = False
+            return reply.unpack()[0]
+        except GLib.Error as e:
+            if not self.warned:
+                log(f'menu extension not reachable ({e.message}); is it enabled? (needs a log out and in after install)')
+                self.warned = True
+            return False
+
+
+def run():
+    pads = {}          # path -> Pad
+    skipped = {}       # path -> ctime of a device that is not a gamepad
+    menu = Menu()
+    try:
+        keyboard = VirtualKeyboard()
+    except OSError as e:
+        keyboard = None
+        log(f'no virtual keyboard ({e}); emulator hotkeys from the menu will not work')
+    fifo = open_fifo()
+    fifo_buf = b''
+    is_open = False
+    want_grab = False
+    combo_since = None
+    combo_done = False
+    held_dir = None
+    next_repeat = 0.0
+    next_scan = 0.0
+
+    def scan():
+        for path in glob.glob('/dev/input/event*'):
+            if path in pads:
+                continue
+            try:
+                ctime = os.stat(path).st_ctime
+            except OSError:
+                continue
+            if skipped.get(path) == ctime:
+                continue
+            pad = open_pad(path)
+            if pad:
+                pads[path] = pad
+                log(f'pad: {pad.name} ({path})')
+            else:
+                skipped[path] = ctime
+
+    def drop(pad):
+        log(f'gone: {pad.name}')
+        try:
+            os.close(pad.fd)
+        except OSError:
+            pass
+        pads.pop(pad.path, None)
+
+    def send(action):
+        nonlocal is_open, want_grab, held_dir
+        is_open = menu.send(action)
+        if not is_open:
+            want_grab = False
+            held_dir = None
+
+    while True:
+        now = time.monotonic()
+        if now >= next_scan:
+            scan()
+            next_scan = now + RESCAN
+            # The menu can also close on its own (Quit game, Sleep ...):
+            # ask, so the pads are never kept from the game.
+            if is_open:
+                is_open = menu.send('state')
+                if not is_open:
+                    want_grab = False
+                    held_dir = None
+
+        deadlines = [next_scan]
+        if combo_since is not None and not combo_done:
+            deadlines.append(combo_since + HOLD)
+        if held_dir:
+            deadlines.append(next_repeat)
+        timeout = max(0.0, min(deadlines) - now)
+
+        try:
+            fds = [p.fd for p in pads.values()] + ([fifo] if fifo is not None else [])
+            ready, _, _ = select.select(fds, [], [], timeout)
+        except (OSError, ValueError):
+            ready = []
+        now = time.monotonic()
+
+        if fifo is not None and fifo in ready:
+            try:
+                fifo_buf += os.read(fifo, 4096)
+            except BlockingIOError:
+                pass
+            *lines, fifo_buf = fifo_buf.split(b'\n')
+            for line in lines:
+                parts = line.decode(errors='replace').split()
+                if len(parts) == 2 and parts[0] == 'key' and keyboard:
+                    keyboard.press(parts[1])
+
+        for pad in [p for p in pads.values() if p.fd in ready]:
+            try:
+                data = os.read(pad.fd, EVENT.size * 64)
+            except BlockingIOError:
+                continue
+            except OSError:
+                drop(pad)
+                continue
+            for off in range(0, len(data) - EVENT.size + 1, EVENT.size):
+                _, _, typ, code, val = EVENT.unpack_from(data, off)
+                active = is_open and pad.grabbed
+                if typ == EV_KEY:
+                    if val:
+                        pad.keys.add(code)
+                    else:
+                        pad.keys.discard(code)
+                        if BTN_DPAD.get(code) == held_dir:
+                            held_dir = None
+                    if val == 1 and active:
+                        act = pad.action(code)
+                        if act in ('up', 'down', 'left', 'right'):
+                            send(act)
+                            held_dir, next_repeat = act, now + REPEAT_DELAY
+                        elif act:
+                            send(act)
+                elif typ == EV_ABS and code in pad.stick_range:
+                    d = pad.stick_dir(code, val)
+                    if d != pad.stick[code]:
+                        pad.stick[code] = d
+                        dirs = (('left', 'right'), ('up', 'down'))[code]
+                        if d and active:
+                            act = dirs[0] if d < 0 else dirs[1]
+                            send(act)
+                            held_dir, next_repeat = act, now + REPEAT_DELAY
+                        elif not d and held_dir in dirs:
+                            held_dir = None
+                elif typ == EV_ABS and code in (ABS_HAT0X, ABS_HAT0Y):
+                    axis = code - ABS_HAT0X
+                    pad.hat[axis] = val
+                    dirs = (('left', 'right'), ('up', 'down'))[axis]
+                    if val and active:
+                        act = dirs[0] if val < 0 else dirs[1]
+                        send(act)
+                        held_dir, next_repeat = act, now + REPEAT_DELAY
+                    elif not val and held_dir in dirs:
+                        held_dir = None
+
+        # Select+Start held long enough on any pad: open or close the menu.
+        if any(p.combo() for p in pads.values()):
+            if combo_since is None:
+                combo_since = now
+            elif not combo_done and now - combo_since >= HOLD:
+                combo_done = True
+                held_dir = None
+                send('toggle')
+                want_grab = is_open
+        else:
+            combo_since, combo_done = None, False
+
+        if held_dir and is_open and now >= next_repeat:
+            send(held_dir)
+            next_repeat = now + REPEAT_RATE
+
+        # Take or give back the pads only while nothing is held.
+        if all(p.idle() for p in pads.values()):
+            for p in pads.values():
+                p.grab(want_grab)
+
+
+def list_pads():
+    found = []
+    for path in sorted(glob.glob('/dev/input/event*'), key=lambda p: int(p[16:])):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError as e:
+            print(f'{path}: cannot open ({e.strerror})')
+            continue
+        try:
+            name = ioctl_str(fd, 0x06)
+        except OSError:
+            name = '?'
+        os.close(fd)
+        pad = open_pad(path)
+        if pad:
+            found.append(pad)
+            print(f'{path}: {name}  -> gamepad ({pad.vid:04x}:{pad.pid:04x})')
+        else:
+            print(f'{path}: {name}')
+    if not found:
+        print('\nno gamepads found')
+        return
+    print('\nPress A, B, the d-pad, L, R, Select and Start on each pad (20 s)...')
+    end = time.time() + 20
+    while time.time() < end:
+        ready, _, _ = select.select([p.fd for p in found], [], [], 0.5)
+        for pad in [p for p in found if p.fd in ready]:
+            try:
+                data = os.read(pad.fd, EVENT.size * 64)
+            except OSError:
+                continue
+            for off in range(0, len(data) - EVENT.size + 1, EVENT.size):
+                _, _, typ, code, val = EVENT.unpack_from(data, off)
+                if typ == EV_KEY and val == 1:
+                    print(f'  {pad.name}: {NAMES.get(code, code)}  -> {pad.role(code)}')
+                elif typ == EV_ABS and code in (ABS_HAT0X, ABS_HAT0Y) and val:
+                    print(f'  {pad.name}: d-pad {"x" if code == ABS_HAT0X else "y"} {val}')
+
+
+if __name__ == '__main__':
+    if '--list' in sys.argv:
+        list_pads()
+    else:
+        run()

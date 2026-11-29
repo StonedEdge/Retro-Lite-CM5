@@ -1,0 +1,105 @@
+/* CM5 quick menu. Sizes are in em of the panel's font size, which
+   extension.js sets from the screen height (14 px on the 720p panel). */
+
+.cm5-scrim { background-color: rgba(5, 7, 10, 0.55); }
+
+.cm5-panel {
+  background-color: #15181d;
+  border-left: 1px solid #2a2f37;
+  color: #c9d1db;
+  spacing: 0.85em;
+}
+
+.cm5-header { spacing: 0.7em; }
+.cm5-time { font-size: 2.3em; font-weight: bold; color: #ffffff; }
+.cm5-chip {
+  font-size: 0.85em; color: #c9d1db; background-color: #252b33;
+  border-radius: 1em; padding: 0.3em 0.8em;
+}
+.cm5-chip-docked { color: #0c1114; background-color: #f0b35b; font-weight: bold; }
+.cm5-battery { color: #ffffff; spacing: 0.4em; }
+.cm5-battery-icon { icon-size: 1.4em; color: #e3e8ee; }
+
+.cm5-tabs { spacing: 0.3em; }
+.cm5-badge {
+  font-size: 0.8em; font-weight: bold; color: #e3e8ee; background-color: #2b313a;
+  border-radius: 1em; padding: 0.2em 0.6em;
+}
+.cm5-tab { font-size: 0.93em; color: #9aa4b1; padding: 0.45em 0.8em; border-radius: 1.2em; }
+.cm5-tab-on { background-color: #3ddbc4; color: #0c1114; font-weight: bold; }
+
+.cm5-page { spacing: 0.6em; }
+.cm5-grid { spacing: 0.6em; }
+
+.cm5-row {
+  background-color: #1c2027; border-radius: 0.85em;
+  padding: 0.8em 1em; border: 2px solid transparent; spacing: 0.7em;
+}
+.cm5-focus { background-color: #252c36; border-color: #3ddbc4; }
+.cm5-danger { background-color: #3a2226; }
+.cm5-danger .cm5-button-label { color: #ffb3bd; }
+
+.cm5-label { color: #c9d1db; }
+.cm5-value { color: #ffffff; }
+.cm5-icon { icon-size: 1.25em; color: #e3e8ee; }
+.cm5-button-label { font-weight: bold; color: #e3e8ee; }
+
+.cm5-track { background-color: #303741; border-radius: 3px; }
+.cm5-fill { background-color: #3ddbc4; border-radius: 3px; }
+.cm5-knob { background-color: #ffffff; border-radius: 1em; }
+
+.cm5-switch { background-color: #3a414b; border-radius: 1em; }
+.cm5-switch.cm5-on { background-color: #3ddbc4; }
+.cm5-switch-dot { background-color: #ffffff; border-radius: 1em; }
+
+.cm5-seg {
+  font-size: 0.93em; text-align: center; color: #c9d1db;
+  background-color: #252b33; border-radius: 0.6em; padding: 0.55em 0;
+}
+.cm5-seg-on { background-color: #3ddbc4; color: #0c1114; font-weight: bold; }
+.cm5-seg-off { color: #6f7884; background-color: #1f242b; }
+
+.cm5-section { font-size: 0.85em; color: #8b95a3; }
+.cm5-line { spacing: 0.5em; }
+.cm5-note { font-size: 0.9em; color: #8b95a3; }
+
+.cm5-footer { border-top: 1px solid #2a2f37; padding-top: 0.7em; spacing: 1em; }
+.cm5-hint { font-size: 0.85em; color: #8b95a3; }
+.cm5-status { font-size: 0.85em; color: #f0b35b; }
+
+/* On-screen keyboard: a bar at the bottom of the main screen. */
+.cm5-kb {
+  background-color: rgba(21, 24, 29, 0.96);
+  border: 1px solid #2a2f37; border-radius: 1em; color: #c9d1db;
+}
+.cm5-key {
+  text-align: center; color: #e3e8ee; background-color: #252b33;
+  border-radius: 0.5em; padding: 0.55em 0; border: 2px solid transparent;
+}
+.cm5-key-on { background-color: #2f4a47; color: #3ddbc4; font-weight: bold; }
+.cm5-key-focus { background-color: #3ddbc4; color: #0c1114; font-weight: bold; border-color: #3ddbc4; }
+
+/* Toasts: short notices at the top of the main screen. */
+.cm5-toast {
+  background-color: rgba(21, 24, 29, 0.95); color: #e3e8ee;
+  border: 1px solid #2a2f37; border-left: 4px solid #3ddbc4;
+  border-radius: 0.8em; padding: 0.6em 1.1em;
+}
+.cm5-toast-warn { border-left-color: #f0b35b; }
+.cm5-toast-icon { color: #3ddbc4; }
+.cm5-toast-warn .cm5-toast-icon { color: #f0b35b; }
+
+/* Game tab: the game's logo or cover from ES-DE. */
+.cm5-art { border-radius: 0.6em; margin-bottom: 0.3em; }
+
+/* Scrolling tabs: a slim bar in the accent colour on the right. GNOME's
+   theme gives the handle a minimum width and a transparent border; both are
+   reset here, or a 6 px bar cannot hold them and is drawn broken. */
+.cm5-scroll StScrollBar { padding: 0; margin: 0; min-width: 0; width: 5px; }
+.cm5-scroll StScrollBar StBin#trough {
+  background-color: rgba(255, 255, 255, 0.06); border-radius: 3px; border: 0; margin: 0; }
+.cm5-scroll StScrollBar StButton#vhandle {
+  background-color: rgba(61, 219, 196, 0.6); border-radius: 3px; border: 0; margin: 0;
+  min-width: 5px; min-height: 24px; padding: 0; }
+.cm5-scroll StScrollBar StButton#vhandle:hover,
+.cm5-scroll StScrollBar StButton#vhandle:active { background-color: rgba(61, 219, 196, 0.8); }
