@@ -35,11 +35,11 @@ Main() {
 		focal)
 			# your code here
 			;;
-		jammy)
-			InstallRetroLiteJammy
-			;;
 		noble)
 			InstallRetroLiteNoble
+			;;
+		resolute)
+			InstallRetroLiteResolute
 			;;
 	esac
 } # Main
@@ -247,53 +247,39 @@ InstallAdvancedDesktop()
 	apt clean
 } # InstallAdvancedDesktop
 
-InstallRetroLiteJammy()
-{
-    add-apt-repository -y ppa:liujianfeng1994/panfork-mesa
-    add-apt-repository -y ppa:liujianfeng1994/rockchip-multimedia
-    apt-get update
-    apt-get dist-upgrade -y
-    apt-get install -yy mali-g610-firmware rockchip-multimedia-config avahi-daemon git dialog unzip xmlstarlet glmark2-es2-wayland chrpath vim libelf-dev chromium-browser libwidevinecdm kodi
-	[[ -f /usr/share/doc/avahi-daemon/examples/sftp-ssh.service ]] && cp /usr/share/doc/avahi-daemon/examples/sftp-ssh.service /etc/avahi/services/
-	[[ -f /usr/share/doc/avahi-daemon/examples/ssh.service ]] && cp /usr/share/doc/avahi-daemon/examples/ssh.service /etc/avahi/services/
-    git clone --depth=1 https://github.com/RetroPie/RetroPie-Setup.git /opt/RetroPie-Setup
-    cp /tmp/overlay/goodix_cfg_group.bin /lib/firmware
-    cp /tmp/overlay/fhdtouch.dts /usr/lib/
-    cp /tmp/overlay/libdri2to3.so /usr/lib/
-    cp -r /tmp/overlay/libmali /usr/lib/
-    cp -r /tmp/overlay/gl4es /usr/lib/
-    cp /tmp/overlay/malirun_wayland.sh /usr/sbin/malirunW
-    chmod 755 /usr/sbin/malirunW
-    cp /tmp/overlay/malirun_x11.sh /usr/sbin/malirunX
-    chmod 755 /usr/sbin/malirunX
-    cp /tmp/overlay/malirun.sh /usr/sbin/malirun
-    chmod 755 /usr/sbin/malirun
-    cp /tmp/overlay/boost.sh /usr/sbin/
-    chmod 755 /usr/sbin/boost.sh
-    cp /tmp/overlay/powersave.sh /usr/sbin/
-    chmod 755 /usr/sbin/powersave.sh
-    sed -i 's/#HandleLidSwitch\(.*\)=.*/HandleLidSwitch\1=poweroff/g' /etc/systemd/logind.conf
-    echo -e '\nexport SDL_GAMECONTROLLERCONFIG="03000000feca00000550000000000000,CM5 Gamepad,platform:Linux,a:b1,b:b0,x:b3,y:b2,back:b5,guide:b14,start:b4,leftstick:b12,rightstick:b13,leftshoulder:b11,rightshoulder:b10,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:b6,righttrigger:b7"\nMUTTER_ALLOW_HYBRID_GPUS=1\n' >> /etc/profile
-} # InstallRetroLiteJammy
-
 InstallRetroLiteNoble()
 {
+    add-apt-repository ppa:ernstp/mesaaco --yes --no-update
     add-apt-repository -y ppa:liujianfeng1994/rockchip-multimedia
     apt-get update
     apt-get dist-upgrade -y
-    apt-get install -yy rockchip-multimedia-config avahi-daemon git dialog unzip xmlstarlet glmark2-es2-wayland chrpath vim libelf-dev chromium-browser libwidevinecdm0 vulkan-tools kodi
-    dpkg -i /tmp/overlay/vulkan/libmali-valhall-g610-g13p0-wayland-gbm_1.9-1_arm64.deb
-    cp -dr /tmp/overlay/vulkan/usr/* /usr/
-    cp -dr /tmp/overlay/vulkan/etc/* /etc/
+    apt-get install -yy libegl-mesa0 libgl1-mesa-dri libglapi-mesa libglx-mesa0 mesa-libgallium steam-devices
+    apt-get install -yy rockchip-multimedia-config avahi-daemon git dialog unzip xmlstarlet glmark2-es2-wayland chrpath vim libelf-dev chromium-browser libwidevinecdm0 vulkan-tools btop libssl-dev
+    apt-get install -yy build-essential bvi cmake ffmpeg gdb git glmark2-es2 libasound2-dev libavcodec-dev libavformat-dev libavutil-dev libbluetooth-dev libbz2-dev libcurl4-openssl-dev libdrm-dev libepoxy0 libepoxy-dev libevdev-dev libgl1-mesa-dev liblzma-dev libpangocairo-1.0-0 libpugixml-dev libpulse-dev libqt6svg6-dev libsamplerate0-dev libsdl2-dev libswscale-dev libsystemd-dev libudev-dev libusb-1.0-0-dev libvulkan-dev libwayland-client0 libwayland-cursor0 libwayland-dev libwayland-egl1 libwayland-server0 libx11-xcb-dev libxcb-dri2-0-dev libxcb-dri3-dev libxcb-present-dev libxcb-shm0-dev libxi-dev libxrandr-dev lzma-dev meson pkg-config qt6-base-private-dev qt6-wayland strace vkmark vulkan-tools wayland-protocols x11proto-dev xwayland libglu1-mesa mesa-utils xauth wayland-utils
+    apt-get install -yy extra-cmake-modules wayland-protocols libfmt-dev libpugixml-dev liblzma-dev libminizip-dev libspeexdsp-dev libcubeb-dev libminiupnpc-dev libsfml-dev libmbedtls-dev libhidapi-dev libmgba-dev minizip gettext
+    dpkg -i /tmp/overlay/libmali-valhall-g610-g29p1_1.10-1_arm64.deb
+    dpkg -i /tmp/overlay/xwayland_23.2.6-1ubuntu0.8+cixmali1_arm64.deb
 	[[ -f /usr/share/doc/avahi-daemon/examples/sftp-ssh.service ]] && cp /usr/share/doc/avahi-daemon/examples/sftp-ssh.service /etc/avahi/services/
 	[[ -f /usr/share/doc/avahi-daemon/examples/ssh.service ]] && cp /usr/share/doc/avahi-daemon/examples/ssh.service /etc/avahi/services/
-    git clone --depth=1 https://github.com/RetroPie/RetroPie-Setup.git /opt/RetroPie-Setup
-    cp /tmp/overlay/boost.sh /usr/sbin/
-    chmod 755 /usr/sbin/boost.sh
-    cp /tmp/overlay/powersave.sh /usr/sbin/
-    chmod 755 /usr/sbin/powersave.sh
+    cp /tmp/overlay/goodix_cfg_group.bin /lib/firmware/
+    chmod 755 /lib/firmware/goodix_cfg_group.bin
     sed -i 's/#HandleLidSwitch\(.*\)=.*/HandleLidSwitch\1=poweroff/g' /etc/systemd/logind.conf
-    echo -e '\nexport SDL_GAMECONTROLLERCONFIG="03000000feca00000550000000000000,CM5 Gamepad,platform:Linux,a:b1,b:b0,x:b3,y:b2,back:b5,guide:b14,start:b4,leftstick:b12,rightstick:b13,leftshoulder:b11,rightshoulder:b10,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:b6,righttrigger:b7"\nMUTTER_ALLOW_HYBRID_GPUS=1\n' >> /etc/profile
+    echo -e '\nexport MUTTER_ALLOW_HYBRID_GPUS=1\nexport KWIN_COMPOSE=O2ES\nexport MESA_LOADER_DRIVER_OVERRIDE=zink\nexport GALLIUM_DRIVER=zink' >> /etc/profile
 } # InstallRetroLiteNoble
+
+InstallRetroLiteResolute()
+{
+    curl -fsSLo /etc/apt/sources.list.d/armbian-beta.sources https://raw.githubusercontent.com/ginkage/mesa-cix/cix/ci/armbian-beta.sources && curl -fsSLo /etc/apt/preferences.d/armbian-beta.pref https://raw.githubusercontent.com/ginkage/mesa-cix/cix/ci/armbian-beta.pref && apt-get update
+    apt-get update
+    apt-get dist-upgrade -y
+    apt-get install -yy avahi-daemon btop build-essential bvi cabextract chromium-browser chrpath clang cmake dialog extra-cmake-modules ffmpeg g++-mingw-w64-i686-posix g++-x86-64-linux-gnu gcc-mingw-w64-i686-posix gdb gettext git glmark2-es2 glmark2-es2-wayland glslang-tools gnome-terminal libarchive-tools libasound2-dev libavcodec-dev libavformat-dev libavutil-dev libbluetooth-dev libbz2-dev libclang-dev libcubeb-dev libcurl4-openssl-dev libdrm-dev libegl-mesa0 libelf-dev libepoxy-dev libepoxy0 libevdev-dev libfmt-dev libgl1-mesa-dev libgl1-mesa-dri libglu1-mesa libglx-mesa0 libhidapi-dev libmbedtls-dev libmgba-dev libminiupnpc-dev libminizip-dev libpangocairo-1.0-0 libpugixml-dev libpulse-dev libqt6svg6-dev libsamplerate0-dev libsdl2-dev libsfml-dev libspeexdsp-dev libssl-dev libswscale-dev libsystemd-dev libudev-dev libusb-1.0-0-dev libvulkan-dev libwayland-client0 libwayland-cursor0 libwayland-dev libwayland-egl1 libwayland-server0 libx11-xcb-dev libxcb-dri2-0 libxcb-dri2-0-dev libxcb-dri3-dev libxcb-present-dev libxcb-shm0-dev libxi-dev libxrandr-dev lld llvm-dev mesa-libgallium mesa-utils meson minizip ninja-build pkg-config qt6-base-private-dev qt6-wayland squashfs-tools steam-devices strace unzip vim vkmark vulkan-tools wayland-protocols wayland-utils x11proto-dev xauth xmlstarlet xwayland xxhash
+    curl -fsSL https://raw.githubusercontent.com/ginkage/libmali-rockchip/master/scripts/install-rk-gpu.sh | sh -s -- -y
+	[[ -f /usr/share/doc/avahi-daemon/examples/sftp-ssh.service ]] && cp /usr/share/doc/avahi-daemon/examples/sftp-ssh.service /etc/avahi/services/
+	[[ -f /usr/share/doc/avahi-daemon/examples/ssh.service ]] && cp /usr/share/doc/avahi-daemon/examples/ssh.service /etc/avahi/services/
+    cp /tmp/overlay/goodix_cfg_group.bin /lib/firmware/
+    chmod 755 /lib/firmware/goodix_cfg_group.bin
+    sed -i 's/#HandleLidSwitch\(.*\)=.*/HandleLidSwitch\1=poweroff/g' /etc/systemd/logind.conf
+    echo -e '\nexport MUTTER_ALLOW_HYBRID_GPUS=1\nexport KWIN_COMPOSE=O2ES\nexport MESA_LOADER_DRIVER_OVERRIDE=zink\nexport GALLIUM_DRIVER=zink' >> /etc/profile
+} # InstallRetroLiteResolute
 
 Main "$@"
